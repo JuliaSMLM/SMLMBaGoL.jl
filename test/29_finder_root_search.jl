@@ -55,10 +55,64 @@ using Random
         @test all(t -> abs(t - gs) ≤ 0.05, ts)
         @test maximum(ts) - minimum(ts) ≤ 0.05
     end
+
+    # The point-resolution guard must shrink with the stopping tolerance so it
+    # cannot reject the final bracket-closing steps as already evaluated.
+    @testset "small-tolerance bracket regression" begin
+        tol = 0.01
+        found = search(affine(6.3, 0.8), 3.0; tol, root = 6.3, max_steps = 24)
+        @test found.converged
+        @test found.n_evals ≤ 24
+        a, b = found.bracket_nm
+        @test a ≤ 6.3 ≤ b
+        # An evaluated exact root retains the existing immediate-stop behavior;
+        # otherwise convergence requires a bracket no wider than 2tol.
+        exact = any(p -> p[1] == p[2] == found.tau_nm, found.path)
+        @test exact || b - a ≤ 2tol
+    end
+
+    @testset "affine tolerance sweep" begin
+        for s in (0.6, 0.8), gs in (3.7, 6.3), g0 in (1.0, 3.0, 8.0, 14.0),
+                tol in (0.01, 0.03, 0.1)
+            @testset "s=$s, root=$gs, start=$g0, tol=$tol" begin
+                found = search(affine(gs, s), g0; tol, root = gs, max_steps = 24)
+                @test found.converged
+                @test found.n_evals ≤ 24
+                @test all(isfinite, found.bracket_nm)
+                check_minimum_steps(found, tol)
+            end
+        end
+    end
+
     r = search(affine(6.3, 0.8), 14.0)
     @test r.converged
     @test length(r.method_path) == r.n_evals == length(r.path)
     @test r.method_path[1] === :start
+
+    # Without a usable secant, small residuals probe 2tol in either direction
+    # after the separated second point. Equal residuals leave the slope unresolved.
+    for direction in (-1, 1)
+        rp = search(g -> g + direction * 0.125, 7.0; tol = 0.125, max_steps = 3)
+        @test first.(rp.path) == [7.0, 7.0 + direction * 0.5, 7.0 + direction * 0.75]
+        @test rp.method_path == [:start, :jump, :jump]
+        @test !rp.converged
+    end
+
+    # Small tolerances must not stall or exhaust the cap on a flat residual;
+    # an unevaluated grid end must still be tried when it is near the last point.
+    for (g0, root, tol) in ((3.0, 6.0, 0.01), (13.28, 14.0, 0.1))
+        rp = search(g -> min(g + 0.125, root), g0; tol, root)
+        @test rp.converged
+        @test rp.tau_nm == root
+        @test rp.n_evals ≤ 12
+        @test last(rp.path) == (root, root)
+    end
+    # The same grid-end exception applies at the lower bound.
+    bottom = search(g -> max(g - 0.125, 0.0), 0.72; root = 0.0)
+    @test bottom.converged
+    @test bottom.tau_nm == 0.0
+    @test bottom.n_evals ≤ 12
+    @test last(bottom.path) == (0.0, 0.0)
 
     # The bracket secant slope gives no distance bound across this kink. In
     # particular, start 7 used to return 6.507 nm with converged=true (tol = 0.1).
