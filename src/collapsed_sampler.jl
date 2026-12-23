@@ -149,7 +149,7 @@ Run the collapsed Gibbs sampler on a set of localizations.
 - `callback_interval=1`: How often to call callback (at least 1 when a callback is given)
 # Move distribution
 - 50%: Allocation Gibbs sweep (full sweep per iteration)
-- 25%: Split/merge (K ± 1, restricted Gibbs scan)
+- 25%: Split/merge (K ± 1, restricted Gibbs scan; one attempt per $(_EMITTERS_PER_SM_ATTEMPT) expected emitters)
 - 25%: Birth/death (K ± 1, singleton detach/absorb)
 - `n_restricted_scans=5`: Jain-Neal restricted Gibbs scans per split/merge.
   0 = sequential allocation only (Round 3 behavior).
@@ -327,10 +327,12 @@ function run_collapsed_chain(
             acceptance[:gibbs_sweep] = (prev[1] + 1, prev[2] + 1)
         elseif r < 0.75
             # Split-merge
-            accepted, move_type = propose_split_merge!(state, locs, μ, current_shape, ρ;
-                                                        n_restricted_scans=n_restricted_scans)
-            prev = acceptance[move_type]
-            acceptance[move_type] = (prev[1] + (accepted ? 1 : 0), prev[2] + 1)
+            for _sm in 1:_n_split_merge(N, μ)
+                accepted, move_type = propose_split_merge!(state, locs, μ, current_shape, ρ;
+                                                            n_restricted_scans=n_restricted_scans)
+                prev = acceptance[move_type]
+                acceptance[move_type] = (prev[1] + (accepted ? 1 : 0), prev[2] + 1)
+            end
         else
             # Birth-death (multiple substeps for K-mixing throughput)
             for _bd in 1:n_bd_substeps
@@ -421,11 +423,13 @@ function run_collapsed_iterations!(
                 acceptance[:gibbs_sweep] = (prev[1] + 1, prev[2] + 1)
             end
         elseif r < 0.75
-            accepted, move_type = propose_split_merge!(state, locs, μ, shape, ρ;
-                                                        n_restricted_scans=n_restricted_scans)
-            if acceptance !== nothing
-                prev = acceptance[move_type]
-                acceptance[move_type] = (prev[1] + (accepted ? 1 : 0), prev[2] + 1)
+            for _sm in 1:_n_split_merge(length(locs), μ)
+                accepted, move_type = propose_split_merge!(state, locs, μ, shape, ρ;
+                                                            n_restricted_scans=n_restricted_scans)
+                if acceptance !== nothing
+                    prev = acceptance[move_type]
+                    acceptance[move_type] = (prev[1] + (accepted ? 1 : 0), prev[2] + 1)
+                end
             end
         else
             for _bd in 1:n_bd_substeps

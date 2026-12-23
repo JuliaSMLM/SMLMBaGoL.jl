@@ -1,119 +1,96 @@
 # Split/Merge Move Reference
 
-*Updated: proposal-kernel + $\Delta_{K\text{-prior}}$ correction round (2026-07-04).
-Corrected the restricted-scan description to the actual predictive-only proposal +
-Metropolized DM accept/reject (the code never forms $(n_k+\gamma)\,p_{\text{pred}}$
-weights), and added the missing $\Delta_{K\text{-prior}}$ (Poisson-$K$) acceptance term.
-Prior round added the K! occupied-label multiplicity term ($\Delta_{K!}$) and the
-Fix A merge seed-compatibility guard. Update this file at end of each sampler research round.*
-
-**Code:** `propose_split_merge!` in `src/collapsed_moves.jl`.
+**Code:** `propose_split_merge!`, `_neighbor_pair` and `_n_split_merge` in `src/collapsed_moves.jl`.
 
 ---
 
 ## Overview
 
-RJMCMC split/merge with $|\Delta K| = 1$ random proposals, Jain-Neal restricted Gibbs scans, and full MH acceptance. Constitutes 25% of move selection.
+Split/merge moves with $|\Delta K| = 1$ on two neighboring localizations, with Jain-Neal restricted Gibbs
+scans (Jain & Neal 2004) and a Metropolis-Hastings acceptance. Split/merge takes 25% of the move selections. Each
+selection makes $\max(1, \mathrm{round}(N / 10\mu))$ attempts: one per ten emitters expected in the piece.
 
 ---
 
-## Phase 1: Direction Selection
+## Phase 1: The pair decides the direction
 
-$$b_K = P(\text{split at } K), \quad d_K = 1 - b_K$$
+1. Draw localization $i$ uniformly.
+2. Draw $j \ne i$ with weight $e^{-d_{ij}^2/2}$, where
+   $d_{ij}^2 = (x_i-x_j)^2/(\sigma_{x,i}^2+\sigma_{x,j}^2) + (y_i-y_j)^2/(\sigma_{y,i}^2+\sigma_{y,j}^2)$, by
+   rejection. After $N$ rejected draws ($i$ is isolated) the attempt ends without a proposal.
+3. $z_i = z_j$: propose to split that cluster. $z_i \ne z_j$: propose to merge the two clusters.
 
-- $K = 1$: $b_K = 1$ (always split)
-- $K \geq N$: $d_K = 1$ (always merge)
-- Otherwise: $b_K = d_K = 0.5$
+The probability $q(i,j)$ depends on the localizations only, not on the grouping. A split and the merge that undoes
+it are proposed from the same pair, so $q(i,j)$ is the same in both directions and cancels. There is no
+direction probability and no choice among clusters, hence no term for either.
 
----
+**Why neighbors.** The earlier move drew a pair of clusters uniformly from the $K(K-1)/2$ pairs. One wrongly split
+emitter was then offered its merge about once in $K^2/2$ merge attempts. With many localizations per emitter,
+single-localization moves cannot dissolve half an emitter, so wrong splits outlived a default run and $K$ came out
+high. Starting from a random localization, a wrongly split emitter is offered its merge in about one attempt in
+$2K$; with $K/10$ attempts per selection that is once in 20 selections at any $K$.
 
-## Phase 2: Execute Split or Merge
-
-### Split ($K \to K+1$)
-
-1. **Select parent** cluster uniformly: $1/K$
-2. **Random seed selection:** pick two members (ordered pair, probability $1/(m(m-1))$).
-   Seed 1 $\to$ sub-A, Seed 2 $\to$ sub-B.
-3. **Canonical ordering** of remaining members (sorted by loc index)
-4. **Sequential allocation (launch) — predictive-only proposal + Metropolized DM factor:**
-   for each remaining member $j$, propose from the **spatial predictive alone** (no DM weight):
-
-$$q_B = \frac{p_{\text{pred}}(d_j \mid \text{sub-B})}{p_{\text{pred}}(d_j \mid \text{sub-A}) + p_{\text{pred}}(d_j \mid \text{sub-B})}$$
-
-   then Metropolize the DM concentration factor — accept the proposed sub-cluster with
-   $\alpha = \min\!\big(1,\, (n_{\text{new}}+\gamma)/(n_{\text{old}}+\gamma)\big)$. This
-   spatial-proposal + DM-accept/reject targets the $(n_k+\gamma)\,p_{\text{pred}}$ conditional
-   **without ever forming those weights explicitly**; the tracked *transition* density of the
-   Metropolized step (not the raw predictive) is what enters $q_{\text{alloc}}$. Code:
-   `_restricted_step(::DMAllocation, …)`. (`DecoupledAllocation`: pure predictive, no
-   accept/reject; `CategoricalAllocation`: same.)
-
-5. **Restricted Gibbs scans (Jain-Neal):** `n_restricted_scans - 1` intermediate sweeps (no density tracking) + 1 final sweep (density tracked $\to q_{\text{alloc}}$). Only the final sweep enters the MH ratio. Default `n_restricted_scans = 5`.
-
-6. Forward structural density: $q_{\text{fwd}} = (1/K) \times q_{\text{alloc}}$
-7. Reverse structural density: $q_{\text{rev}} = 1/\binom{K+1}{2}$
-
-### Merge ($K \to K-1$)
-
-1. **Select pair** uniformly: $1/\binom{K}{2}$
-2. **Random seed selection** matching the split bijection. Seed density cancels.
-3. **Canonical ordering,** `is_in_b` relative to sub-cluster labels
-4. **Reverse allocation density** via Jain-Neal:
-   a. Sample launch via sequential allocation from merged members
-   b. Run `n_restricted_scans - 1` intermediate sweeps on launch
-   c. Compute transition density: intermediate $\to$ current allocation using hybrid state
-   d. **Fix A (seed-compatibility guard):** if `is_in_b[1]` — both drawn seeds fell in the
-      SAME pre-merge cluster — the reverse split cannot recreate this seed pair (a split
-      pins seed1$\to$A, seed2$\to$B), so $q_{\text{rev}} = 0$ ($\log q_{\text{alloc\_rev}} = -\infty$).
-      Without the guard the Jain-Neal scan (which never re-scans the seeds) fabricates a
-      *positive* reverse density → DB violation → over-merge → $K$ biased **down**. Do NOT
-      "fix" this by resampling seeds until compatible: that changes the seed law
-      $1/(m(m-1)) \to 1/(2 n_A n_B)$ and silently re-breaks DB.
-5. Forward: $q_{\text{fwd}} = 1/\binom{K}{2}$
-6. Reverse: $q_{\text{rev}} = (1/(K-1)) \times q_{\text{alloc\_rev}}$
-7. Execute merge: move all locs from slot B into slot A, deactivate B.
+**Number of attempts.** It depends on $N$ and $\mu$, which the move holds fixed. It must not depend on the current
+$K$ or grouping: the kernel would then no longer leave the target invariant.
 
 ---
 
-## Phase 3: MH Acceptance
+## Phase 2: Proposal
 
-$$\log \alpha = \Delta_{\text{spatial}} + \Delta_{\text{partition}} + \Delta_{\text{proposal}} + \Delta_{\text{count}} + \Delta_{K\text{-prior}} + \Delta_{\text{move\_type}} + \Delta_{K!}$$
+The member list is $[i, j]$ followed by the other members of the one or two clusters in index order, the same list in
+both directions.
 
-(matches `collapsed_moves.jl`: `log_α = Δ_spatial + Δ_partition + Δ_proposal + Δ_count + Δ_K_prior + Δ_move_type + Δ_Kfac`.)
+1. **Launch.** $i$ seeds sub-cluster A, $j$ seeds B. Each other member joins one of the two with probability
+   proportional to its spatial predictive.
+2. **Intermediate scans.** `n_restricted_scans - 1` restricted Gibbs scans over the members other than the seeds. For
+   each member, propose from the spatial predictive alone,
+
+$$q_B = \frac{p_{\text{pred}}(d_l \mid \text{B})}{p_{\text{pred}}(d_l \mid \text{A}) + p_{\text{pred}}(d_l \mid \text{B})}$$
+
+   then accept with $\min\big(1, (n_{\text{new}}+\gamma)/(n_{\text{old}}+\gamma)\big)$, which targets the
+   $(n_k+\gamma)\,p_{\text{pred}}$ conditional (`_restricted_step(::DMAllocation, …)`; `DecoupledAllocation` and
+   `CategoricalAllocation` use the predictive alone).
+3. **Final scan.**
+   - Split: one more scan gives the proposed two clusters; its transition density is $q_{\text{scan}}$.
+   - Merge: $q_{\text{scan}}$ is the density with which that scan would reach the present two clusters from the
+     launch (`_restricted_gibbs_transition_density`).
+
+With `n_restricted_scans = 0` the launch itself is the proposal and $q_{\text{scan}}$ is its sequential density.
+
+---
+
+## Phase 3: Acceptance
+
+With $K$ clusters on the merged side and $K+1$ on the split side,
+
+$$\log R = \Delta_{\text{spatial}} + \Delta_{\text{partition}} + \Delta_{\text{count}} + \Delta_{K\text{-prior}} + \Delta_{K!} - \log q_{\text{scan}}$$
+
+A split is accepted with probability $\min(1, R)$ and a merge with $\min(1, 1/R)$.
 
 | Term | Definition |
 |------|-----------|
-| $\Delta_{\text{spatial}}$ | $\sum_k \log\text{ML}_k^{\text{new}} - \sum_k \log\text{ML}_k^{\text{old}}$ |
-| $\Delta_{\text{partition}}$ | $\log P_{\text{DM}}(z' \mid K') - \log P_{\text{DM}}(z \mid K)$ |
-| $\Delta_{\text{proposal}}$ | $\log q_{\text{rev}} - \log q_{\text{fwd}}$ |
-| $\Delta_{\text{count}}$ | $\log P(N \mid K') - \log P(N \mid K)$ (uses **fixed** $\mu_0$) |
-| $\Delta_{K\text{-prior}}$ | $\log P_{\text{Pois}}(K' \mid \rho A) - \log P_{\text{Pois}}(K \mid \rho A)$. **Only under a Poisson $K$ prior** (`:flat`, `_uses_poisson_k_prior`); $0$ for `:locmix`. |
-| $\Delta_{\text{move\_type}}$ | $\log(d_{K'}/b_K)$ for splits, $\log(b_{K'}/d_K)$ for merges |
-| $\Delta_{K!}$ | $\log K'! - \log K!$ ($=+\log(K{+}1)$ split, $-\log K$ merge). **Only under a Poisson $K$ prior** (`_uses_poisson_k_prior`); cancels the prior's $-\log K!$ so the kernel targets the coherent $K$-posterior $T_{\text{fac}} = K!\,T_1$ instead of the canonical $T_1$. Exact at fixed hyperparameters ($e^{\lambda m}$ carry-through only matters when learning $\mu/\text{shape}/\rho$). No-op for `:locmix`. |
+| $\Delta_{\text{spatial}}$ | $\log\text{ML}(A) + \log\text{ML}(B) - \log\text{ML}(A \cup B)$ |
+| $\Delta_{\text{partition}}$ | change of $\log P_{\text{DM}}(z \mid K)$; only the three clusters and the $K$ terms enter (`_partition_prior_split`) |
+| $\Delta_{\text{count}}$ | $\log P(N \mid K+1) - \log P(N \mid K)$ at the current $\mu$ |
+| $\Delta_{K\text{-prior}}$ | $\log P_{\text{Pois}}(K+1 \mid \rho A) - \log P_{\text{Pois}}(K \mid \rho A)$; only under a Poisson $K$ prior (`:flat`, `:ipp`), $0$ for `:locmix` |
+| $\Delta_{K!}$ | $\log(K+1)$, only under a Poisson $K$ prior: cancels the prior's $-\log K!$, so the kernel targets $T_{\text{fac}} = K!\,T_1$ |
 
-On rejection: full rollback from saved state.
+The state changes only on acceptance.
 
 ---
 
-## Key Invariants
+## Key invariants
 
-- **Fixed $\mu$ in count ratio:** Uses initial $\mu$ (prior mean), not adaptive, to prevent $\mu$-$K$ feedback.
-- **Seed density cancellation:** $1/(m(m-1))$ appears in both split and merge via RJMCMC bijection and cancels. Must NOT be included explicitly (see KB #12).
-- **Restricted Gibbs:** Intermediate sweeps are "free" (Jain-Neal 2004). Only final sweep density enters MH.
-- **Hybrid state for merge reverse:** Members already processed use TARGET assignment; later members use INTERMEDIATE state.
-
----
-
-## Performance (Round 9 brute-force, N=6)
-
-| Test | Split acc. | Merge acc. |
-|------|-----------|------------|
-| Well-separated (d/σ=10) | ~7% | ~7% |
-| Close dimer (d/σ=3) | ~5% | ~10% |
-| Single emitter | ~3% | ~15% |
-| SM-only well-sep | ~7% | ~7% |
-
-SM-only brute-force FAILS at 1.76x max ratio (well-separated). BD compensates.
+- **The pair is drawn from the data alone.** Weighting it by anything that depends on the current clusters would put
+  $q(i,j)$ back into the ratio.
+- **Seeds stay fixed.** Drawing the pair first makes every merge reversible: $i$ and $j$ are in different clusters by
+  construction. The earlier move drew the two seeds of a merge afterward and had to reject pairs that fell in one
+  cluster (`math_reference.md`, Section 9.4).
+- **Intermediate scans are free.** Only the density of the final scan enters the ratio.
+- **Hybrid state for the merge.** Members already scanned are in their target cluster, later ones where the launch left
+  them.
+- **Alone, the move does not reach every grouping.** It cannot separate two localizations that are never drawn as a
+  pair. The Gibbs sweep and birth/death do; the full kernel is irreducible.
 
 ---
 
@@ -121,12 +98,6 @@ SM-only brute-force FAILS at 1.76x max ratio (well-separated). BD compensates.
 
 | Value | What | Justification |
 |-------|------|---------------|
-| 50/50 | Split/merge coin flip | Equal $K\pm 1$; boundary-aware |
-| $\gamma = \alpha$ | DM concentration | From NegBin count model |
+| 10 | expected emitters per attempt | about 25 offers per wrong split in a default burn-in; in simulated pieces of 40 to 100 emitters, 5 and 20 gave the same counts |
+| $\gamma = \alpha$ | DM concentration | from the NegBin count model |
 | 5 | `n_restricted_scans` | 4 intermediate + 1 final Jain-Neal |
-
----
-
-## Known Limitations
-
-The per-allocation DM penalty ($\approx -2.5$ to $-5$ per split) creates an energy barrier that compounds at large $N$. Even though the marginal $P(K)$ favors high $K$, individual split proposals face this barrier. See `docs/math_reference.md` Section 9.1.

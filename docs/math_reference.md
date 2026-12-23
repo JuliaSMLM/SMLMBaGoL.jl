@@ -400,8 +400,12 @@ Evaluate $\log\pi_{\text{locmix}}(\theta)$ on a 2D grid ($3\sigma_{\max}$ margin
 | Move | Probability | Function | $K$ change |
 |------|-------------|----------|-----------|
 | Gibbs allocation sweep | 50% | `gibbs_allocation_sweep!` | Fixed |
-| Split/merge | 25% | `propose_split_merge!` | $\pm 1$ |
+| Split/merge | 25% $\times \max(1, \mathrm{round}(N/10\mu))$ | `propose_split_merge!` | $\pm 1$ |
 | Birth/death | 25% $\times$ `n_bd_substeps` | `propose_birth_death!` | $\pm 1$ |
+
+**Split/merge burst:** When split/merge is selected, one attempt is made per ten emitters expected in the piece
+($N/\mu$), at least one, so that a wrongly split emitter is offered its merge equally often at any piece size.
+$\mu$ is fixed during the burst; the number must not follow the current $K$.
 
 **BD burst:** When birth/death is selected, `n_bd_substeps` (default 5) sequential BD attempts are made.
 
@@ -418,12 +422,14 @@ occupants are skipped to maintain $K$.
 
 ### 7.2 Split/Merge --- see [split-merge.md](split-merge.md)
 
-The MH log ratio contains:
+Two neighboring localizations are drawn from the data alone. In one cluster, they seed a split
+of it; in two, a merge of the two. The draw is the same in both directions and cancels. The MH
+log ratio of a split contains (a merge takes its negative):
 
-$$\log\alpha = \Delta_{\text{spatial}} + \Delta_{\text{partition}} + \Delta_{\text{proposal}} + \Delta_{\text{count}} + \Delta_{K\text{-prior}} + \Delta_{\text{move-type}}$$
+$$\log\alpha = \Delta_{\text{spatial}} + \Delta_{\text{partition}} + \Delta_{\text{count}} + \Delta_{K\text{-prior}} + \Delta_{K!} - \log q_{\text{scan}}$$
 
-where $\Delta_{\text{spatial}}$ is computed with `spatial_ml` and
-$\Delta_{K\text{-prior}}$ is:
+where $q_{\text{scan}}$ is the density of the final restricted Gibbs scan,
+$\Delta_{\text{spatial}}$ is computed with `spatial_ml` and $\Delta_{K\text{-prior}}$ is:
 
 $$\Delta_{K\text{-prior}} =
 \begin{cases}
@@ -433,9 +439,10 @@ $$\Delta_{K\text{-prior}} =
 
 ### 7.3 Birth/Death --- see [birth-death.md](birth-death.md)
 
-The MH log ratio is the same as split/merge except there is no
-$\Delta_{\text{move-type}}$ term. Destination choices use `spatial_pred` so
-birth/death follows the selected spatial target.
+The MH log ratio has the same target terms as split/merge; its proposal term
+$\Delta_{\text{proposal}}$ holds the choice of the localization or singleton and of the
+destination. Destination choices use `spatial_pred` so birth/death follows the selected
+spatial target.
 
 ### 7.4 Hierarchical Updates ($\mu$, $\alpha$, and flat/ipp $\rho$)
 
@@ -555,6 +562,10 @@ Error $<0.02$ per cluster (Round 11). Not significant.
 Under-splitting $\to$ higher $\mu/\alpha$ $\to$ count model shifts toward lower $K$ $\to$ reinforcing. Secondary effect of K-mixing failure.
 
 ### 9.4 Merge DB guard (Fix A) and the peak-K vs Dahl distinction (2026-07-02)
+
+*The present move (Section 7.2) draws the two seeds first and lets them decide between split and
+merge, so the case this guard handled cannot arise and the guard is gone. The record stays
+because the results below were made with it.*
 
 **Fix A --- merge detailed-balance seed-compatibility guard.** A merge draws two reverse-split
 seeds with no one-per-cluster constraint; when both land in the same pre-merge cluster

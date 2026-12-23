@@ -167,3 +167,8 @@ function precision_weighted_distance(
     σ_sum = mean_sigma(loc_i) + mean_sigma(loc_j)
     return d / σ_sum
 end
+
+# Squared lateral distance in units of the variance of the difference of the two positions:
+# chi-squared with 2 degrees of freedom for two localizations of one emitter.
+@inline _pair_distance²(a::SMLMData.AbstractEmitter, b::SMLMData.AbstractEmitter) =
+    (a.x - b.x)^2 / (a.σ_x^2 + b.σ_x^2) + (a.y - b.y)^2 / (a.σ_y^2 + b.σ_y^2)
