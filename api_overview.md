@@ -104,7 +104,8 @@ The method requires `g_start_um` above the root. Its unchanged default `0.008`
 pass the estimate as a numeric `se_adjust`. Starting below the root can find a
 spurious, too-small τ. `start_overmerged` is `m(g_start) < g_start` at the first
 E-step and false without an evaluation; `m(g_start) ≥ g_start` emits a warning.
-`:auto` adds "; start below the root" to its progress note when that field is false.
+`:auto` throws an `ErrorException` when that field is false, and applies no correction
+(with a warning) when no group holds two localizations.
 
 The result includes `tau_hat_um`, `converged`, `censored`, `start_overmerged`,
 `grid_top_um`, `tau_max_um`, and `n_boot_censored` (bootstrap replicates censored

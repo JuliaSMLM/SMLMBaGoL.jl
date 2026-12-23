@@ -197,7 +197,8 @@ import SMLMSim
         Random.seed!(19)
         rm_flat = run_collapsed_chain(em; spatial_model = :flat, motion_kw...)
         @test rm_ipp.state.assignments == rm_flat.state.assignments
-        @test rm_ipp.ρ == rm_flat.ρ == 2.0   # motion retains its prior-mean start
+        # motion retains its prior-mean start: shape 2 over the default rate
+        @test rm_ipp.ρ == rm_flat.ρ == 2.0 / S._rho_prior_rate(nothing, em)
         # the τ finder's E-steps run with the run's intensity_bandwidth
         cam2 = SMLMData.IdealCamera(1:64, 1:64, 0.1)
         Random.seed!(11)

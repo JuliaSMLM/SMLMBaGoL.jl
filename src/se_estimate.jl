@@ -640,6 +640,7 @@ function estimate_se_adjust(smld::SMLMData.SMLD;
         bagol_kwargs...)
 
     _require_2d(smld.emitters, "estimate_se_adjust")
+    _require_valid_fits(smld.emitters, "estimate_se_adjust")
     graph_max_gb >= 0 || throw(ArgumentError("graph_max_gb must be non-negative (got $graph_max_gb)"))
     # τ is the σ-correction to FIND; finding it on already-corrected σ is ill-posed.
     md = hasproperty(smld, :metadata) ? smld.metadata : Dict{String, Any}()
@@ -858,6 +859,7 @@ function estimate_se_adjust_peraxis(smld::SMLMData.SMLD;
         ks_noise::Float64 = 0.0, grid_um = 0.0:0.0001:0.014,
         n_iterations::Int = 4000, burn_in::Int = 2000, bagol_kwargs...)
     _require_2d(smld.emitters, "estimate_se_adjust_peraxis")
+    _require_valid_fits(smld.emitters, "estimate_se_adjust_peraxis")
     md = hasproperty(smld, :metadata) ? smld.metadata : Dict{String, Any}()
     if get(md, "sigma_corrected", false) == true
         throw(ArgumentError("estimate_se_adjust_peraxis expects raw-σ localizations, but the input SMLD " *

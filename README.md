@@ -64,7 +64,8 @@ The method requires `g_start_um` above the root. The unchanged 8 nm default suit
 16 nm, call `estimate_se_adjust` with `g_start_um=0.03`, then pass
 the estimate as a numeric `se_adjust`. A start below the root can find a spurious,
 too-small τ; the finder warns and reports `start_overmerged=false` when its first
-M-step has `m(g_start) ≥ g_start`.
+M-step has `m(g_start) ≥ g_start`, and `se_adjust=:auto` then stops with an error instead of
+applying the value.
 
 ## Installation
 

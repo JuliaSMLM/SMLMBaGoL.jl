@@ -490,12 +490,16 @@ $\rho \mid z \sim \text{Gamma}(a+\sum_i K_i,\, 1/(b+\sum_i A_i'))$, with $K_i$ a
 active clusters of partition $i$ (no overlap masking: halo copies carry their own area
 share) and $\sum_i A_i'$ the exposure, so $\rho$ is the emitter density. Summing the
 padded, floored, overlapping partition areas instead biases it low (the floor caps it
-near $1/(\mu\,9\pi\sigma^2)$). The default prior $\text{Gamma}(2,1)$ acts as
-$1\,\mu\text{m}^2$ of pseudo-area: negligible on whole cells, material below a few
-$\mu\text{m}^2$ (set the bare `run_bagol` keyword `ρ_prior_rate` on small fields;
-it is not a `BaGoLConfig` field). A zero-extent field falls back to
-the old areas with a warning; `k_prior=:none`, locmix and the single-chain path
-(`run_collapsed_chain`) are unchanged. For `LocmixSpatial`,
+near $1/(\mu\,9\pi\sigma^2)$). The default prior is $\text{Gamma}(2, b)$ with
+$b = 300\,\sigma^2$ ($\sigma^2$ the median of $\sigma_x\sigma_y$ over the localizations;
+$0.03\,\mu\text{m}^2$ at $\sigma = 10$ nm), an area without emitters in units of the
+localization uncertainty. It is negligible on fields of many emitters. It cannot be scaled
+with the field instead: the bounding box of one lone emitter is its own scatter, and a rate
+proportional to that box lets the density run up and splits the emitter. Set another rate
+with the `run_bagol` keyword `ρ_prior_rate` (not a `BaGoLConfig` field). A zero-extent field
+falls back to the padded partition areas with a warning. `k_prior=:none` and locmix have no
+$\rho$ in the target, and the single-chain path (`run_collapsed_chain`) uses its own padded
+area as the exposure. For `LocmixSpatial`,
 $\rho$ is not part of the target and remains at its initialized value in
 diagnostics.
 

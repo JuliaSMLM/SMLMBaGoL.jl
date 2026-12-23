@@ -68,8 +68,8 @@ Starting below the root can climb through under-merged groupings that are
 self-consistent at a too-small τ. The result reports `start_overmerged=true`
 only when the first E-step has `m(g_start) < g_start` (false without an evaluation).
 When `m(g_start) ≥ g_start`, the finder warns with both values in nm and advises
-a start above the expected τ. `run_bagol(se_adjust=:auto)` adds
-"; start below the root" to its progress note when `start_overmerged=false`.
+a start above the expected τ. `run_bagol(se_adjust=:auto)` stops with an error when
+`start_overmerged=false`, because merged close molecules and a larger τ look the same there.
 For a larger start, call `estimate_se_adjust` directly and pass its estimate as
 a numeric `se_adjust` to `run_bagol`.
 

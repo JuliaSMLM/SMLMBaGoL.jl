@@ -368,6 +368,16 @@ _data_scaled_rho_start(::AbstractSpatialModel) = false
 _data_scaled_rho_start(::FlatSpatial) = true
 _data_scaled_rho_start(::IntensitySpatial) = true
 
+# Rate b (μm²) of the Gamma(a, b) prior on the emitter density ρ when none is given: an area
+# without emitters, set by the localization uncertainty (median σ², in x and y) rather than
+# in absolute units, so the answer does not depend on the size of the field or on the length
+# unit. It is small against any field of many emitters and large against the scatter of one
+# emitter, whose own bounding box would otherwise be read as a tiny, very dense field.
+const _RHO_PRIOR_RATE_SIGMA2 = 300.0
+_rho_prior_rate(rate::Real, locs) = Float64(rate)
+_rho_prior_rate(::Nothing, locs) =
+    _RHO_PRIOR_RATE_SIGMA2 * median(Float64(l.σ_x) * Float64(l.σ_y) for l in locs)
+
 function _initial_rho(rho, use_data_start::Bool, N, μ0, A, a, b)
     return rho !== nothing ? Float64(rho) : use_data_start ? N / (μ0 * A) : a / b
 end

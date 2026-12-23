@@ -49,6 +49,31 @@ function _require_2d(locs::AbstractVector, caller::AbstractString)
     _throw_3d(bad, caller)
 end
 
+"""
+    _require_valid_fits(locs, caller)
+
+Internal: refuse failed fits at the entry points. Every position must be finite, every σ
+finite and positive, and σ_xy small enough for the covariance to be positive definite. One
+NaN σ used to stop the `:locmix` run with an `InexactError` and to make `:ipp` return one
+emitter per localization without an error. The message gives the count and the first index.
+"""
+function _require_valid_fits(locs::AbstractVector, caller::AbstractString)
+    bad = findall(!_valid_fit, locs)
+    isempty(bad) && return nothing
+    i = first(bad); l = locs[i]
+    throw(ArgumentError("$caller: $(length(bad)) of $(length(locs)) localizations are failed " *
+        "fits; the first is index $i (x=$(l.x), y=$(l.y), σ_x=$(l.σ_x), σ_y=$(l.σ_y), " *
+        "σ_xy=$(get_cov_xy(l))). Positions must be finite, σ finite and positive, and " *
+        "|σ_xy| < σ_x·σ_y. Remove them before grouping, e.g. with a filter on σ."))
+end
+
+function _valid_fit(l)
+    ok = isfinite(l.x) && isfinite(l.y) && isfinite(l.σ_x) && isfinite(l.σ_y) &&
+         l.σ_x > 0 && l.σ_y > 0 && abs(get_cov_xy(l)) < l.σ_x * l.σ_y
+    ok && hasproperty(l, :z) || return ok
+    return isfinite(l.z) && isfinite(l.σ_z) && l.σ_z > 0
+end
+
 # Internal: the one refusal message for a 3D localization type reaching a 2D path
 # (`_require_2d` at the entry points, the generic 2D `_loc_precision` underneath).
 @noinline function _throw_3d(T::Type, caller::AbstractString = "BaGoL's 2D sampler")

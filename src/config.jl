@@ -26,10 +26,9 @@ not config fields.
   localizations) in both its spatial area and its Poisson K prior, so they cancel at
   fixed ρ, and ρ ~ Gamma(a + ΣK_i, 1/(b + ΣA_i)) over all active clusters: the emitter
   density.
-  The default prior Gamma(2, 1) acts as 1 μm² of pseudo-area: negligible on whole cells,
-  material on fields below a few μm² (use the bare `run_bagol` keyword
-  `ρ_prior_rate`; it is not a config field). The single-chain
-  `run_collapsed_chain` update is unchanged.
+  The default prior on ρ is Gamma(2, b) with b = 300 σ² (the median σ_x·σ_y of the
+  localizations): negligible on fields of many emitters. To change it, use the bare
+  `run_bagol` keyword `ρ_prior_rate`; it is not a config field.
   For fully fixed hyperparameters, set both `learn_distribution=false` and
   `learn_rho=false`.
 - `rho=nothing`: Initial ρ in emitters per unit area. If provided with
