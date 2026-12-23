@@ -13,7 +13,7 @@ struct BaGoLDiagnostics
     acceptance_rates::Dict{Symbol, Float64}
     final_μ::Float64
     final_shape::Float64
-    final_ρ::Float64            # emitter density (emitters per μm²)
+    final_ρ::Float64            # emitter density (emitters per μm²); NaN when the target has none (:locmix)
     n_partitions::Int  # 1 for non-partitioned runs
     cluster_sizes::Vector{Int}  # active cluster sizes from final state (what Gamma was fit to)
     partition_k::Vector{Int}    # emitters found per partition (from MAP-N extraction)

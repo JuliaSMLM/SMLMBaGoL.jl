@@ -31,6 +31,23 @@ end
     @test_throws ArgumentError run_collapsed_chain(nan.emitters; n_iterations = 20, burn_in = 5)
     @test_throws ArgumentError estimate_se_adjust(nan)
     @test run_bagol(smld; kw...)[1] isa SMLMData.BasicSMLD
+    # σ = 0 is a valid input when se_adjust supplies the whole error; a negative σ never is.
+    bare(σ) = SMLMData.BasicSMLD([SMLMData.Emitter2DFit{Float64}(e.x, e.y, e.photons, e.bg,
+        σ, σ, 0.0, 0.0; frame = e.frame) for e in smld.emitters], smld.camera, smld.n_frames, 1)
+    @test length(run_bagol(bare(0.0); se_adjust = 0.01, kw...)[1].emitters) ≥ 9
+    @test_throws r"90 of 90 localizations are failed fits" run_bagol(bare(0.0); kw...)
+    @test_throws r"90 of 90 localizations are failed fits" run_bagol(bare(-0.01);
+        se_adjust = 0.01, kw...)
+end
+
+@testset "a density that is not in the model is not reported" begin
+    Random.seed!(2)
+    smld = checks_field([(1 + 0.2i, 1.0) for i in 1:4], 10)
+    kw = (; n_iterations = 200, burn_in = 100, verbose = false, posterior_pixel_size = 0.0)
+    dl = run_bagol(smld; spatial_model = :locmix, kw...)[2]
+    @test isnan(dl.final_ρ) && all(isnan, dl.convergence_trace.rho)
+    di = run_bagol(smld; spatial_model = :ipp, kw...)[2]
+    @test isfinite(di.final_ρ) && all(isfinite, di.convergence_trace.rho)
 end
 
 @testset "automatic se_adjust stops when its start was not above the root" begin

@@ -133,10 +133,10 @@ function _auto_se_adjust_from_finder(finder)
         throw(ErrorException(
             "se_adjust=:auto refused its own estimate of $τ nm: the search started at $g0 nm, " *
             "which was not above the self-consistent tau, so the result cannot be told from " *
-            "molecules closer than the localization error being merged. If the extra error " *
-            "really is that large (check on isolated molecules), run estimate_se_adjust with " *
-            "a larger g_start_um (e.g. 0.03) and pass its result as a numeric se_adjust (μm); " *
-            "otherwise pass the value you trust, or 0.0 for none."))
+            "molecules closer than the localization error being merged. A larger start does not " *
+            "settle it: merged close molecules give the same false value from above. Measure " *
+            "the extra error on isolated molecules (well apart, one spot each) and pass it as a " *
+            "numeric se_adjust (μm), or 0.0 for none."))
     end
     finder.tau_hat_um
 end
@@ -203,7 +203,8 @@ n_j ~ NegBin(shape, shape/(shape + μ)) localizations per emitter (mean μ), whe
   its estimate numerically.
   When the first E-step has `m(g_start) ≥ g_start`, the start was not above the root and
   the run stops with an `ErrorException`: merged close molecules and a larger τ look the
-  same there. When no group holds two localizations, no correction is applied (a warning).
+  same there. So `:auto` only ever applies a τ below its 8 nm start; measure a larger one on
+  isolated molecules and pass it as a number. When no group holds two localizations, no correction is applied (a warning).
 - `force_se_adjust=false`: Override the already-corrected guard (intentional double-count).
 
 # MCMC Arguments
@@ -506,7 +507,7 @@ function _run_bagol_collapsed(
     locs = smld.emitters
     camera = smld.camera
     _require_2d(locs, "run_bagol")
-    _require_valid_fits(locs, "run_bagol")
+    _require_valid_fits(locs, "run_bagol"; zero_sigma=true)
 
     # Progress logging: write directly to file (bypasses stdout buffering)
     _t_start = time()
@@ -560,6 +561,7 @@ function _run_bagol_collapsed(
     end
     locs, _se_tau, _se_msg = _maybe_apply_se_adjust(locs, _se_md, se_adjust, force_se_adjust)
     _se_tau !== nothing && _log_progress(_se_msg)
+    _require_valid_fits(locs, "run_bagol")       # σ = 0 passes only if se_adjust made it positive
 
     ρ_rate = isempty(locs) ? 1.0 : _rho_prior_rate(ρ_prior_rate, locs)
 
@@ -879,9 +881,10 @@ function _run_bagol_collapsed(
         total_K = _field_k(states, partitions, count_bufs)
         shape_str = _learn_shape ? ", shape=$(round(current_shape, digits=2))" : ""
         iter_done = outer * sync_interval
-        _log_progress("Sync $outer/$n_outer (iter $iter_done): K=$total_K, μ=$(round(μ, digits=2))$shape_str, ρ=$(round(ρ, digits=4))")
+        _log_progress("Sync $outer/$n_outer (iter $iter_done): K=$total_K, μ=$(round(μ, digits=2))$shape_str" *
+                      (_uses_poisson_k_prior(states[1]) ? ", ρ=$(round(ρ, digits=4))" : ""))
         push!(trace_iters, iter_done); push!(trace_K, total_K); push!(trace_mu, μ)
-        push!(trace_shape, current_shape); push!(trace_rho, ρ)
+        push!(trace_shape, current_shape); push!(trace_rho, _reported_rho(states[1], ρ))
     end
 
     # Run remaining iterations
@@ -908,7 +911,7 @@ function _run_bagol_collapsed(
     # Final trace point at n_iterations (after the remaining partial-sync iterations)
     if remaining > 0
         push!(trace_iters, n_iterations); push!(trace_K, _field_k(states, partitions, count_bufs))
-        push!(trace_mu, μ); push!(trace_shape, current_shape); push!(trace_rho, ρ)
+        push!(trace_mu, μ); push!(trace_shape, current_shape); push!(trace_rho, _reported_rho(states[1], ρ))
     end
 
     _log_progress("MCMC complete. Extracting MAP-N emitters ($n_partitions partitions, threaded)...")
@@ -1164,7 +1167,7 @@ function _run_bagol_collapsed(
     # Build diagnostics
     diagnostics = BaGoLDiagnostics(
         length(merged_emitters), posterior_k, acceptance_rates,
-        μ, current_shape, ρ, n_partitions, cluster_sizes, partition_k,
+        μ, current_shape, _reported_rho(states[1], ρ), n_partitions, cluster_sizes, partition_k,
         loc_partition_ids, post_img, _se_tau,
         (; iters=trace_iters, K=trace_K, mu=trace_mu, shape=trace_shape, rho=trace_rho, burn_in=burn_in),
         _se_finder, _motion_diag

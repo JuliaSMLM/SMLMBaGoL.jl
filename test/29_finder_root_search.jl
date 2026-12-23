@@ -22,7 +22,7 @@ rootsearch_mstep_rb(d, s2, grid, ix; ks_noise = 0.01, interpolate = false) =
     # A start at or below the root breaks the method's premise: refused, with both numbers.
     below = (; censored = false, converged = true, tau_hat_um = 0.0093, tau_max_um = 0.05,
                start_overmerged = false, path_um = [(0.008, 0.0088)])
-    @test_throws r"refused its own estimate of 9\.3 nm.*started at 8\.0 nm.*numeric se_adjust" SMLMBaGoL._auto_se_adjust_from_finder(below)
+    @test_throws r"refused its own estimate of 9\.3 nm.*started at 8\.0 nm.*larger start does not settle.*numeric se_adjust" SMLMBaGoL._auto_se_adjust_from_finder(below)
     # No E-step with a pair: there is nothing to estimate, and the start value is not applied.
     none = (; censored = false, converged = false, tau_hat_um = 0.008, tau_max_um = 0.05,
               start_overmerged = false, path_um = Tuple{Float64, Float64}[])

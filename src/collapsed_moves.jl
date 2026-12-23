@@ -378,6 +378,10 @@ _rho_prior_rate(rate::Real, locs) = Float64(rate)
 _rho_prior_rate(::Nothing, locs) =
     _RHO_PRIOR_RATE_SIGMA2 * median(Float64(l.σ_x) * Float64(l.σ_y) for l in locs)
 
+# Without a Poisson K prior (:locmix) ρ is not in the target and keeps its start value:
+# report NaN, not a number that reads as a measured density.
+_reported_rho(state::CollapsedState, ρ::Float64) = _uses_poisson_k_prior(state) ? ρ : NaN
+
 function _initial_rho(rho, use_data_start::Bool, N, μ0, A, a, b)
     return rho !== nothing ? Float64(rho) : use_data_start ? N / (μ0 * A) : a / b
 end

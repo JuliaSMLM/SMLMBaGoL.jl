@@ -84,10 +84,11 @@ conjugate Gamma posterior and is drawn exactly — no accept/reject — from
 \rho \mid K, A \;\sim\; \mathrm{Gamma}\big(\text{shape } a + K,\ \text{rate } b + A\big),
 ```
 
-with ``\rho \sim \mathrm{Gamma}(2, 1)`` as prior. In the partitioned `run_bagol` path ``A`` is the
+with ``\rho \sim \mathrm{Gamma}(2, b)`` as prior, ``b = 300\,\sigma^2`` (``\sigma^2`` the median of
+``\sigma_x\sigma_y`` over the localizations; the `ρ_prior_rate` keyword sets another). In the partitioned `run_bagol` path ``A`` is the
 summed exposure ``\sum_i A_i'``, ``A_i' = A_{\text{field}}\,n_i/N_{\text{all}}``, and ``K`` the total
 active cluster count, so ``\rho`` is the emitter density. Under `:locmix` there is no Poisson ``K``
-prior, so this step does not run; ``\rho`` stays at its initial value (see the
+prior, so this step does not run and `final_ρ` is `NaN` (see the
 [IPP target](marginal.md#Inhomogeneous-Poisson-process-prior-(:ipp))).
 
 ## How learning closes the loop

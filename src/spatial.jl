@@ -50,15 +50,16 @@ function _require_2d(locs::AbstractVector, caller::AbstractString)
 end
 
 """
-    _require_valid_fits(locs, caller)
+    _require_valid_fits(locs, caller; zero_sigma=false)
 
 Internal: refuse failed fits at the entry points. Every position must be finite, every σ
 finite and positive, and σ_xy small enough for the covariance to be positive definite. One
 NaN σ used to stop the `:locmix` run with an `InexactError` and to make `:ipp` return one
 emitter per localization without an error. The message gives the count and the first index.
+`zero_sigma=true` lets σ = 0 pass, for the check before `se_adjust` adds τ² to σ².
 """
-function _require_valid_fits(locs::AbstractVector, caller::AbstractString)
-    bad = findall(!_valid_fit, locs)
+function _require_valid_fits(locs::AbstractVector, caller::AbstractString; zero_sigma::Bool=false)
+    bad = findall(l -> !_valid_fit(l, zero_sigma), locs)
     isempty(bad) && return nothing
     i = first(bad); l = locs[i]
     throw(ArgumentError("$caller: $(length(bad)) of $(length(locs)) localizations are failed " *
@@ -67,11 +68,13 @@ function _require_valid_fits(locs::AbstractVector, caller::AbstractString)
         "|σ_xy| < σ_x·σ_y. Remove them before grouping, e.g. with a filter on σ."))
 end
 
-function _valid_fit(l)
-    ok = isfinite(l.x) && isfinite(l.y) && isfinite(l.σ_x) && isfinite(l.σ_y) &&
-         l.σ_x > 0 && l.σ_y > 0 && abs(get_cov_xy(l)) < l.σ_x * l.σ_y
+function _valid_fit(l, zero_sigma::Bool)
+    σok(σ) = isfinite(σ) && (σ > 0 || (zero_sigma && σ == 0))
+    c = get_cov_xy(l)
+    ok = isfinite(l.x) && isfinite(l.y) && σok(l.σ_x) && σok(l.σ_y) &&
+         (abs(c) < l.σ_x * l.σ_y || (zero_sigma && c == 0))
     ok && hasproperty(l, :z) || return ok
-    return isfinite(l.z) && isfinite(l.σ_z) && l.σ_z > 0
+    return isfinite(l.z) && σok(l.σ_z)
 end
 
 # Internal: the one refusal message for a 3D localization type reaching a 2D path
@@ -81,7 +84,8 @@ end
         "which carries a z coordinate. BaGoL would group on x and y alone and drop z, " *
         "merging molecules that differ only in depth. Convert to a 2D type " *
         "(e.g. SMLMData.Emitter2DFit) if dropping z is intended; the chain itself " *
-        "(run_collapsed_chain) runs 3D fits given as SMLMData.Emitter3DFit."))
+        "(run_collapsed_chain with spatial_model=:flat or :ipp) runs 3D fits given as " *
+        "SMLMData.Emitter3DFit."))
 end
 
 """

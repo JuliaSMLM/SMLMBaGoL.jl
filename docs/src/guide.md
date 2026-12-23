@@ -161,14 +161,15 @@ diagnostics.se_adjust                                         # the (τx, τy) t
 
 The method requires `g_start_um` above the root. The unchanged 8 nm default suits
 τ below 8 nm. For larger τ, such as
-16 nm, call `estimate_se_adjust(smld; g_start_um=0.03)` and pass the
+16 nm, call `estimate_se_adjust(smld; g_start_um=0.03)` on isolated molecules and pass the
 estimate as a numeric `se_adjust`. Starting below the root can find a spurious,
 too-small τ through under-merged groupings. The finder reports `start_overmerged`
 from `m(g_start) < g_start` at the first E-step (false if there is no evaluation).
 When `m(g_start) ≥ g_start`, it warns with both values in nm, and `:auto` stops with an
 error that gives the refused estimate: from such a start, close molecules merged into one
-group cannot be told from a larger τ. Check τ on isolated molecules, or call
-`estimate_se_adjust` with a larger start, and pass the value as a numeric `se_adjust`.
+group cannot be told from a larger τ, and a larger start gives the merged molecules the same
+false value. So `:auto` only ever applies a τ below 8 nm. Measure a larger one on isolated
+molecules (well apart, one spot each) and pass it as a numeric `se_adjust`.
 
 The automatic estimator is **isotropic** — it finds a single scalar `τ`, then reports and
 applies it as `(τx, τy)` with `τx = τy`. Its initial M-step grid is 0–14 nm and extends

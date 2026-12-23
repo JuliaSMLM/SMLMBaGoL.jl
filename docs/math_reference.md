@@ -500,8 +500,7 @@ with the `run_bagol` keyword `ρ_prior_rate` (not a `BaGoLConfig` field). A zero
 falls back to the padded partition areas with a warning. `k_prior=:none` and locmix have no
 $\rho$ in the target, and the single-chain path (`run_collapsed_chain`) uses its own padded
 area as the exposure. For `LocmixSpatial`,
-$\rho$ is not part of the target and remains at its initialized value in
-diagnostics.
+$\rho$ is not part of the target, and the diagnostics report `NaN` for it.
 
 **Code:** `_update_mu_collapsed_global!`, `_update_shape_collapsed_global!` (the
 $N$-step adaptive bursts the chain uses), `_update_rho_collapsed_global!`, and
