@@ -35,6 +35,9 @@ struct BaGoLDiagnostics
     # (N×D μm, recovered per-emitter v̂), `axis_mean`, `axis_std` (length-D μm). The
     # plot_report velocity histogram and the summary mean±std read this.
     motion::Union{Nothing, NamedTuple}
+    # The field's emitter count at each recorded iteration, clusters weighted by core fraction
+    # (unrounded; its histogram is posterior_k). `count_rhat` compares it between runs.
+    count_trace::Vector{Float64}
 end
 
 # ============================================================================

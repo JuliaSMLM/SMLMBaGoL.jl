@@ -141,11 +141,12 @@ import SMLMSim
         m4 = S.build_intensity_map(sub, bsub; bandwidth = 0.1)
         res = run_kernel_invariance_test(sub, IPPTarget(m4);
             μ = 3.0, shape = 2.0, ρ = 3.0, K_max = 4,
-            n_steps_per_state = 6000, n_mcmc_iterations = 100_000, mcmc_burn_in = 2_000)
+            n_steps_per_state = 30_000, n_mcmc_iterations = 100_000, mcmc_burn_in = 2_000)
         @test res.label_multiplicity === :factorial
         # The Wald p-value also rejects :flat in 9 of 12 seeds while TV stays ~4e-4.
         # Bound the upper 95% confidence limit of one-step TV instead: pi'P - pi'.
-        @test res.wald.tv_upper_95 < 0.005
+        # The bound is sampling noise and falls as 1/sqrt(n_steps_per_state).
+        @test res.wald.tv_upper_95 < 0.003
         # long-run K marginal matches the exact posterior
         @test res.k_test.verdict == :pass
     end

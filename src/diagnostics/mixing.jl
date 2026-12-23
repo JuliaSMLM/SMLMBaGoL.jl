@@ -138,6 +138,37 @@ function _gelman_rubin(chains::AbstractVector{<:AbstractVector{<:Real}})
     return sqrt(V_hat / W)
 end
 
+"""
+    count_rhat(diagnostics::BaGoLDiagnostics...) -> (; rhat, means, difference)
+
+Did the emitter count settle? Compares the emitter count of [`run_bagol`](@ref) runs of the
+same data and settings, started from different random seeds.
+
+- `rhat`: split R-hat of the count over the recorded iterations, the spread between the means
+  of the half-runs against the spread within them; 1 when they agree. `NaN` with fewer than
+  four recorded iterations.
+- `means`: the average count of each run.
+- `difference`: the largest minus the smallest of `means`, as a fraction of their average.
+
+When `rhat` is above 1.2 and `difference` is more than you can accept, double `n_iterations`
+and `burn_in` and run both again. In simulated fields about one settled pair in four was
+above 1.2, most of them with averages within 2%. Two runs that agree usually have settled,
+but both start from one cluster, so very short runs can be wrong together, and one run cannot
+judge itself.
+
+```julia
+Random.seed!(1); _, d1 = run_bagol(smld, cfg)
+Random.seed!(2); _, d2 = run_bagol(smld, cfg)
+count_rhat(d1, d2)
+```
+"""
+function count_rhat(diagnostics::BaGoLDiagnostics...)
+    traces = [d.count_trace for d in diagnostics]
+    means = mean.(traces)
+    return (; rhat = split_gelman_rubin(traces), means,
+            difference = (maximum(means) - minimum(means)) / mean(means))
+end
+
 # ============================================================================
 # Indicator ESS for discrete K
 # ============================================================================

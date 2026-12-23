@@ -59,7 +59,9 @@ not config fields.
 # Partitioning
 - `partition_sigma=3.0`: DBSCAN threshold in sigma units (Inf=no partitioning)
 - `min_partition_size=0`: Minimum locs per partition
-- `max_partition_size=1000`: METIS-split partitions larger than this
+- `max_partition_size=1000`: METIS-split partitions larger than this, except those no wider
+  than about one emitter. With many localizations per emitter, raise it to about 12 times
+  that number (2500 at 200)
 - `skip_partition_size=typemax(Int)`: Skip partitions larger than this
 - `overlap=:auto`: Overlap width for bisected partitions (`:auto` or Float64 in μm)
 - `bridge_ratio=0.0`: Optional bridge refinement strength for DBSCAN clusters

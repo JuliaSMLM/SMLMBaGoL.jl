@@ -83,19 +83,21 @@ end
 accumulator_result(acc::_CoreCountBuffer) = acc.buf
 
 """
-    _record_field_k!(counts, bufs, it_lo, it_hi, burn_in) -> counts
+    _record_field_k!(counts, trace, bufs, it_lo, it_hi, burn_in) -> counts
 
 Internal: for each recorded iteration in `it_lo:it_hi` (after burn-in), sum the
 partitions' core-weighted counts into the field total, round it to the nearest
-integer K and add one to `counts[K+1]`.
+integer K and add one to `counts[K+1]`; the unrounded total is appended to `trace`.
 """
-function _record_field_k!(counts::Vector{Int}, bufs::Vector{_CoreCountBuffer},
+function _record_field_k!(counts::Vector{Int}, trace::Vector{Float64},
+                          bufs::Vector{_CoreCountBuffer},
                           it_lo::Int, it_hi::Int, burn_in::Int)
     for it in max(it_lo, burn_in + 1):it_hi
         tot = 0.0
         for b in bufs
             tot += b.buf[mod1(it, length(b.buf))]
         end
+        push!(trace, tot)
         k = round(Int, tot)
         length(counts) < k + 1 && append!(counts, zeros(Int, k + 1 - length(counts)))
         counts[k + 1] += 1

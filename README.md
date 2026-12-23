@@ -143,6 +143,7 @@ Alongside the grouped `BasicSMLD`, `run_bagol` returns a `BaGoLDiagnostics` with
 - `posterior_image` — Rao-Blackwellized super-resolution posterior image (or `nothing`): each cluster's posterior density integrated over each pixel, summed over recorded iterations (`Float64`; divide by `n_iterations - burn_in` for emitters per pixel). It is a dense matrix over the field, 8 bytes per pixel: 5.0 GB (4.7 GiB) for a 25 µm × 25 µm field at the default 1 nm pixel, 0.2 GB at 5 nm
 - `se_adjust` — the applied uncertainty correction `(τx, τy)` in μm, or `nothing`
 - `convergence_trace` — per-sync `K`/μ/shape trace for burn-in assessment
+- `count_trace` — the field's emitter count at every recorded iteration; `count_rhat(d1, d2)` compares two runs with different seeds: `rhat` above 1.2 asks for more iterations, and `difference` says how far apart the two averages are
 
 ## Standard reports
 
@@ -171,7 +172,7 @@ enabled (`julia --threads=auto`) to use the parallelism.
 ```julia
 result_smld, diagnostics = run_bagol(smld;
     partition_sigma    = 3.0,    # DBSCAN neighbor threshold in σ units
-    max_partition_size = 1000,   # split larger partitions with METIS
+    max_partition_size = 1000,   # split larger partitions with METIS (2500 at 200 locs/emitter)
     overlap            = :auto,  # boundary overlap for cross-partition context
     sync_interval      = 100)    # iterations between global μ/shape updates
 ```

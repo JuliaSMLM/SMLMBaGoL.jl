@@ -3,6 +3,13 @@
 # One assignment sample is kept for the emitter list every _MAPN_THIN recorded iterations.
 const _MAPN_THIN = 5
 
+# Pieces cut from a larger partition should hold this many times `_locs_per_spot`, which reads
+# 1.2 (single emitters) to 1.7 (hexamers with 3σ sides) times the localizations per emitter. In
+# dense simulated fields the count was within 2% at 12 emitters per piece and up to 14% high
+# at 5, where a large share of the emitters lies on a cut.
+const _MIN_SPOTS_PER_PIECE = 6
+const _ADVISED_SPOTS_PER_PIECE = 8
+
 """
     _with_rng(f, rng::Xoshiro)
 
@@ -178,7 +185,11 @@ n_j ~ NegBin(shape, shape/(shape + μ)) localizations per emitter (mean μ), whe
 # Partitioning Arguments
 - `partition_sigma=3.0`: DBSCAN threshold in sigma units (Inf = no partitioning)
 - `min_partition_size=0`: Minimum locs per partition (smaller clusters dropped as noise)
-- `max_partition_size=1000`: Split partitions larger than this
+- `max_partition_size=1000`: Cut partitions larger than this many localizations into pieces.
+  Raise it when emitters have many localizations, to about 12 times the localizations per
+  emitter (2500 at 200): an emitter on a cut is seen in two pieces, and pieces of a few
+  emitters gave counts up to 14% high in dense simulated fields. `run_bagol` warns when it
+  cuts pieces that small. A partition no wider than about one emitter is never cut.
 - `bridge_ratio=0.0`: Optional DBSCAN bridge refinement strength
 - `min_split_size=3`: Minimum core component size for bridge refinement
 - `skip_partition_size=typemax(Int)`: Skip partitions larger than this
@@ -589,8 +600,20 @@ function _run_bagol_collapsed(
             something(μ, μ_prior_shape * μ_prior_scale), 0.0, ρ_prior_shape, ρ_rate)
         empty_smld = SMLMData.BasicSMLD(SMLMData.Emitter2DFit{Float64}[], camera, 1, 1)
         empty_diag = BaGoLDiagnostics(0, Int[], Dict{Symbol,Float64}(), 0.0, shape, _initial_ρ, 0, Int[], Int[], Int[], nothing, _se_tau,
-            (; iters=Int[], K=Int[], mu=Float64[], shape=Float64[], rho=Float64[], burn_in=0), _se_finder, nothing)
+            (; iters=Int[], K=Int[], mu=Float64[], shape=Float64[], rho=Float64[], burn_in=0), _se_finder, nothing, Float64[])
         return empty_smld, empty_diag
+    end
+
+    pieces = filter(p -> p.parent_id > 0, partitions)
+    if !isempty(pieces) && _dahl_out === nothing
+        per_spot = _locs_per_spot(pieces)
+        if max_partition_size < _MIN_SPOTS_PER_PIECE * per_spot
+            @warn "run_bagol cut dense regions into pieces of at most $max_partition_size " *
+                  "localizations, and an emitter there has up to about " *
+                  "$(round(Int, per_spot)). Emitters on the cuts can be counted twice: " *
+                  "consider max_partition_size = " *
+                  "$(ceil(Int, _ADVISED_SPOTS_PER_PIECE * per_spot / 500) * 500)."
+        end
     end
 
     n_overlap_locs = sum(count(p.is_overlap) for p in partitions)
@@ -824,6 +847,7 @@ function _run_bagol_collapsed(
     # posterior_k: field_k_counts[k+1] = recorded iterations whose field total K (summed over
     # partitions, each cluster weighted by its core fraction) rounds to k
     field_k_counts = Int[]
+    field_k_trace = Float64[]          # the unrounded total at each recorded iteration
     # Adaptive MH proposal scales for the hyperparameters (tuned during burn-in, then frozen)
     mu_scale = 0.3; shape_scale = 0.3
 
@@ -844,8 +868,8 @@ function _run_bagol_collapsed(
                 partition_times_ns[i] += time_ns() - t0
             end
         end
-        _record_field_k!(field_k_counts, count_bufs, (outer - 1) * sync_interval + 1,
-                         outer * sync_interval, burn_in)
+        _record_field_k!(field_k_counts, field_k_trace, count_bufs,
+                         (outer - 1) * sync_interval + 1, outer * sync_interval, burn_in)
 
         # Write archive samples if past burn-in
         if archive !== nothing && (outer * sync_interval) > burn_in
@@ -904,8 +928,8 @@ function _run_bagol_collapsed(
                 end
             end
         end
-        _record_field_k!(field_k_counts, count_bufs, n_outer * sync_interval + 1,
-                         n_iterations, burn_in)
+        _record_field_k!(field_k_counts, field_k_trace, count_bufs,
+                         n_outer * sync_interval + 1, n_iterations, burn_in)
     end
 
     # Final trace point at n_iterations (after the remaining partial-sync iterations)
@@ -1170,7 +1194,7 @@ function _run_bagol_collapsed(
         μ, current_shape, _reported_rho(states[1], ρ), n_partitions, cluster_sizes, partition_k,
         loc_partition_ids, post_img, _se_tau,
         (; iters=trace_iters, K=trace_K, mu=trace_mu, shape=trace_shape, rho=trace_rho, burn_in=burn_in),
-        _se_finder, _motion_diag
+        _se_finder, _motion_diag, field_k_trace
     )
     result_smld = SMLMData.BasicSMLD(merged_emitters, camera, 1, 1)
 

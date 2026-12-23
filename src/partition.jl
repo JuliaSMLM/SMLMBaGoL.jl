@@ -32,6 +32,43 @@ function Partition{E}(id::Int, locs::Vector{E}, original_indices::Vector{Int},
 end
 
 """
+    _is_one_spot(locs) -> Bool
+
+True when the localizations scatter around their mean at most twice as widely (rms) as their
+own σ, that is, when they are no wider than about one emitter. Cutting such a partition does
+not make it smaller, because the overlap adds nearly all of it to every piece, and it puts
+the emitter in every piece: one with 1100 localizations was returned as about 30.
+"""
+function _is_one_spot(locs::Vector{<:SMLMData.AbstractEmitter})
+    w = [1 ./ get_sigma(l) .^ 2 for l in locs]
+    x = [get_coords(l) for l in locs]
+    center = sum(broadcast.(*, w, x)) ./ sum(w)
+    scatter = sum(sum(wi .* (xi .- center) .^ 2) for (wi, xi) in zip(w, x))
+    return scatter <= 2.0^2 * length(center) * (length(locs) - 1)
+end
+
+"""
+    _locs_per_spot(partitions) -> Float64
+
+Localizations per emitter-sized spot, from the positions alone: twice the median number of
+localizations a localization has within the distance that half the pairs from one emitter
+keep. It equals the localizations per emitter for separated emitters and is higher (about 1.7
+times for hexamers with 3σ sides) where neighbors overlap. At most 200 localizations are used.
+"""
+function _locs_per_spot(partitions)
+    counts = Int[]
+    total = sum(length(p.locs) for p in partitions)
+    step = cld(total, 200)
+    k = 0
+    for p in partitions, a in p.locs
+        k += 1
+        k % step == 0 || continue
+        push!(counts, count(b -> _pair_distance²(a, b) < 2 * log(2), p.locs))
+    end
+    return 2 * median(counts)
+end
+
+"""
     partition_locs(locs; partition_sigma, min_size, max_size, skip_size, boundary_margin, overlap)
 
 Partition localizations using precision-weighted DBSCAN.
@@ -42,7 +79,8 @@ Two localizations are neighbors if `||p_i - p_j|| / (σ_i + σ_j) < partition_si
 - `locs`: Vector of localizations
 - `partition_sigma=3.0`: DBSCAN threshold in sigma units (Inf = no partitioning)
 - `min_size=0`: Minimum locs per partition (clusters below this are noise)
-- `max_size=1000`: Split partitions larger than this
+- `max_size=1000`: Split partitions larger than this, except those no wider than about one
+  emitter
 - `skip_size=typemax(Int)`: Skip partitions larger than this (Inf = never skip)
 - `boundary_margin=0.0`: Distance from edge to flag as boundary (0 = auto: partition_sigma×median(σ))
 - `overlap=:auto`: Overlap width for bisected oversized partitions. `:auto` uses
@@ -119,13 +157,13 @@ function partition_locs(
         partition = Partition{E}(partition_id, cluster_locs, indices, is_boundary, 0)
 
         n_locs = length(cluster_locs)
-        if n_locs <= max_size
-            # Small enough, keep as-is
-            push!(partitions, partition)
-            partition_id += 1
-        elseif n_locs >= skip_size
+        if n_locs > max_size && n_locs >= skip_size
             # Too large, skip entirely
             push!(skipped, partition)
+            partition_id += 1
+        elseif n_locs <= max_size || _is_one_spot(cluster_locs)
+            # Small enough, or too narrow to cut: keep as-is
+            push!(partitions, partition)
             partition_id += 1
         else
             # Between max_size and skip_size: split recursively with overlap

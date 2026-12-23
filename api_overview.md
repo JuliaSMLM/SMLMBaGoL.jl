@@ -49,7 +49,7 @@ motion_sigma = 0.002        # per-axis end-to-end drift prior SD (μm); needs pe
 # Partitioning
 partition_sigma = 3.0       # DBSCAN threshold in σ units (Inf = no partitioning)
 min_partition_size = 0
-max_partition_size = 1000   # METIS-split partitions larger than this
+max_partition_size = 1000   # METIS-split partitions larger than this; about 12x the locs per emitter if that is more
 skip_partition_size = typemax(Int)
 overlap = :auto             # boundary overlap width (:auto or Float64 μm)
 bridge_ratio = 0.0          # optional DBSCAN bridge refinement
@@ -81,7 +81,11 @@ Hyperpriors (`μ_prior_shape`, `μ_prior_scale`, `shape_prior_shape`, `shape_pri
 `BaGoLDiagnostics` fields: `n_emitters`, `posterior_k`, `acceptance_rates`, `final_μ`,
 `final_shape`, `n_partitions`, `posterior_image`, `se_adjust`, `convergence_trace`,
 `motion` (velocities + mean/std when `motion=:linear`), `se_finder` (when
-`keep_se_finder=true`).
+`keep_se_finder=true`), `count_trace` (emitter count per recorded iteration).
+
+`count_rhat(d1, d2) -> (; rhat, means, difference)`: split R-hat of the emitter count between
+runs with different seeds, each run's average count, and their relative difference; with
+`rhat` above 1.2 and a difference that matters, double `n_iterations` and `burn_in`.
 
 ---
 
