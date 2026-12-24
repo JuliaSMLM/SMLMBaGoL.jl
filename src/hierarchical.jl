@@ -45,19 +45,15 @@ function _get_collapsed_counts(state::CollapsedState)
 end
 
 """
-    _collapsed_count_loglik(state, dist; cluster_mask=nothing) -> Float64
+    _collapsed_count_loglik(state, dist) -> Float64
 
 Compute sum of logpdf(dist, n) over active cluster counts.
-If `cluster_mask` is provided, skip clusters where `cluster_mask[j] == false`
-(used to exclude clusters containing overlap locs).
 Zero-allocation: iterates directly over clusters without collecting counts.
 """
-function _collapsed_count_loglik(state::CollapsedState, dist::UnivariateDistribution;
-                                  cluster_mask::Union{Nothing, BitVector}=nothing)
+function _collapsed_count_loglik(state::CollapsedState, dist::UnivariateDistribution)
     ll = 0.0
     @inbounds for (j, cs) in enumerate(state.clusters)
         state.active[j] || continue
-        (cluster_mask !== nothing && !cluster_mask[j]) && continue
         ll += logpdf(dist, Int(cs.n))
     end
     return ll
@@ -218,7 +214,81 @@ function _rho_posterior_params(states::AbstractVector{<:CollapsedState},
 end
 
 """
-    _update_mu_collapsed_global!(states, μ_current, shape, config; cluster_masks=nothing) -> Float64
+    _add_cluster_sizes!(counts, state, mask) -> counts
+
+Add the state's active clusters to a histogram of cluster sizes, `counts[n]` = clusters of `n`
+localizations. `mask` (one flag per cluster slot, or `nothing`) leaves clusters out.
+"""
+function _add_cluster_sizes!(counts::Vector{Int}, state::CollapsedState,
+                             mask::Union{Nothing, BitVector})
+    @inbounds for (j, cs) in enumerate(state.clusters)
+        (state.active[j] && (mask === nothing || mask[j])) || continue
+        n = Int(cs.n)
+        while length(counts) < n
+            push!(counts, 0)
+        end
+        counts[n] += 1
+    end
+    return counts
+end
+
+"""
+    _cluster_sizes(states, cluster_masks) -> Vector{Int}
+
+Histogram of cluster sizes pooled over all partitions. The count likelihood of a whole field
+is then a sum over the sizes that occur, some tens of terms, instead of one over all clusters.
+The terms are added in another order, so the likelihood agrees to rounding.
+"""
+function _cluster_sizes(states::AbstractVector{<:CollapsedState},
+                        cluster_masks::Union{Nothing, Vector{BitVector}})
+    counts = Int[]
+    for (i, s) in enumerate(states)
+        _add_cluster_sizes!(counts, s, cluster_masks === nothing ? nothing : cluster_masks[i])
+    end
+    return counts
+end
+
+"""Σ logpdf(NB(shape, shape/(shape + μ)), n) over the clusters of a size histogram."""
+function _sizes_loglik(counts::Vector{Int}, shape::Float64, μ::Float64)
+    dist = NegativeBinomial(shape, shape / (shape + μ))
+    ll = 0.0
+    for (n, m) in enumerate(counts)
+        m > 0 && (ll += m * logpdf(dist, n))
+    end
+    return ll
+end
+
+"""
+    _hyper_walk(loglik, x, lo, hi, prior_dist, scale; n_steps, adapt) -> (x, scale)
+
+`n_steps` multiplicative random-walk MH steps for one positive hyperparameter in `[lo, hi]`.
+
+The conditional posterior is tight when there are many clusters, so a large fixed scale
+rejects almost everything (stepwise, stuck behaviour): `adapt` tunes the scale.
+"""
+function _hyper_walk(loglik, x::Float64, lo::Float64, hi::Float64,
+                     prior_dist::UnivariateDistribution, scale::Float64;
+                     n_steps::Int, adapt::Bool)
+    # The current log-lik is kept across steps; only the proposal's is computed.
+    ll_cur = loglik(x); lp_cur = logpdf(prior_dist, x)
+    n_acc = 0
+    for _ in 1:n_steps
+        x_prop = x * exp(randn() * scale)
+        (x_prop < lo || x_prop > hi) && continue
+        ll_prop = loglik(x_prop); lp_prop = logpdf(prior_dist, x_prop)
+        if log(rand()) < (ll_prop - ll_cur) + (lp_prop - lp_cur) + (log(x_prop) - log(x))
+            x = x_prop; ll_cur = ll_prop; lp_cur = lp_prop; n_acc += 1
+        end
+    end
+    # Robbins-Monro-style scale adaptation toward ~30% acceptance, BURN-IN ONLY (finite
+    # adaptation → post-burn-in chain is fixed-scale MH, so ergodicity is preserved).
+    new_scale = adapt ? clamp(scale * exp(0.5 * (n_acc / n_steps - 0.3)), 0.002, 1.0) : scale
+    return (x, new_scale)
+end
+
+"""
+    _update_mu_collapsed_global!(states, μ_current, shape, config, scale; cluster_masks=nothing)
+        -> (μ, scale)
 
 Global MH update for μ using pooled counts across all collapsed partition states.
 If `cluster_masks` is provided (Vector{BitVector}), only clusters where
@@ -229,44 +299,15 @@ function _update_mu_collapsed_global!(states::AbstractVector{<:CollapsedState},
                                       config::NamedTuple, scale::Float64;
                                       cluster_masks::Union{Nothing, Vector{BitVector}}=nothing,
                                       n_steps::Int=50, adapt::Bool=false)
-    # Check any active (unmasked) clusters exist
-    total_active = if cluster_masks === nothing
-        sum(s.n_active for s in states)
-    else
-        sum(count(j -> s.active[j] && cluster_masks[i][j], eachindex(s.active))
-            for (i, s) in enumerate(states))
-    end
-    total_active == 0 && return (μ_current, scale)
-
-    cm(i) = cluster_masks !== nothing ? cluster_masks[i] : nothing
-    count_loglik(m) = (p = shape / (shape + m);
-                       d = NegativeBinomial(shape, p);
-                       sum(_collapsed_count_loglik(s, d; cluster_mask=cm(i)) for (i, s) in enumerate(states)))
-    prior_dist = Gamma(config.μ_prior_shape, config.μ_prior_scale)
-
-    # N MH steps per sync with the current log-lik CACHED across steps (only the proposal
-    # is recomputed). The conditional posterior is tight when there are many clusters, so a
-    # large fixed scale rejects almost everything (the old stepwise/stuck behaviour) — hence
-    # the adaptive scale below.
-    μ = μ_current
-    ll_cur = count_loglik(μ); lp_cur = logpdf(prior_dist, μ)
-    n_acc = 0
-    for _ in 1:n_steps
-        μ_prop = μ * exp(randn() * scale)
-        (μ_prop < 1.0 || μ_prop > 500.0) && continue
-        ll_prop = count_loglik(μ_prop); lp_prop = logpdf(prior_dist, μ_prop)
-        if log(rand()) < (ll_prop - ll_cur) + (lp_prop - lp_cur) + (log(μ_prop) - log(μ))
-            μ = μ_prop; ll_cur = ll_prop; lp_cur = lp_prop; n_acc += 1
-        end
-    end
-    # Robbins-Monro-style scale adaptation toward ~30% acceptance, BURN-IN ONLY (finite
-    # adaptation → post-burn-in chain is fixed-scale MH, so ergodicity is preserved).
-    new_scale = adapt ? clamp(scale * exp(0.5 * (n_acc / n_steps - 0.3)), 0.002, 1.0) : scale
-    return (μ, new_scale)
+    counts = _cluster_sizes(states, cluster_masks)
+    isempty(counts) && return (μ_current, scale)
+    return _hyper_walk(m -> _sizes_loglik(counts, shape, m), μ_current, 1.0, 500.0,
+                       Gamma(config.μ_prior_shape, config.μ_prior_scale), scale; n_steps, adapt)
 end
 
 """
-    _update_shape_collapsed_global!(states, μ, shape_current, config; cluster_masks=nothing) -> Float64
+    _update_shape_collapsed_global!(states, μ, shape_current, config, scale; cluster_masks=nothing)
+        -> (shape, scale)
 
 Global MH update for shape using pooled counts across all collapsed partition states.
 If `cluster_masks` is provided (Vector{BitVector}), only clusters where
@@ -277,45 +318,19 @@ function _update_shape_collapsed_global!(states::AbstractVector{<:CollapsedState
                                          config::NamedTuple, scale::Float64;
                                          cluster_masks::Union{Nothing, Vector{BitVector}}=nothing,
                                          n_steps::Int=50, adapt::Bool=false)
-    total_active = if cluster_masks === nothing
-        sum(s.n_active for s in states)
-    else
-        sum(count(j -> s.active[j] && cluster_masks[i][j], eachindex(s.active))
-            for (i, s) in enumerate(states))
-    end
-    total_active == 0 && return (shape_current, scale)
-
-    cm(i) = cluster_masks !== nothing ? cluster_masks[i] : nothing
+    counts = _cluster_sizes(states, cluster_masks)
+    isempty(counts) && return (shape_current, scale)
+    prior_dist = Gamma(config.shape_prior_shape, config.shape_prior_scale)
     # See _update_shape_collapsed: only when γ is tied to shape does the per-cluster
     # NB product give the correct shape likelihood; otherwise shape enters solely
     # through each partition's total-count model NB(N_i; K_i·shape, p).
-    _shape_coupled_dm = config.allocation_model === :dm && config.gamma === nothing
-    count_loglik(sh) = if _shape_coupled_dm
-        p = sh / (sh + μ); d = NegativeBinomial(sh, p)
-        sum(_collapsed_count_loglik(s, d; cluster_mask=cm(i)) for (i, s) in enumerate(states))
-    else
-        p = sh / (sh + μ)
-        acc = 0.0
-        for (i, s) in enumerate(states)
-            Ki, Ni = _collapsed_kn(s; cluster_mask=cm(i))
-            Ki == 0 && continue
-            acc += logpdf(NegativeBinomial(Ki * sh, p), Ni)
-        end
-        acc
+    if config.allocation_model === :dm && config.gamma === nothing
+        return _hyper_walk(sh -> _sizes_loglik(counts, sh, μ), shape_current, 0.5, 50.0,
+                           prior_dist, scale; n_steps, adapt)
     end
-    prior_dist = Gamma(config.shape_prior_shape, config.shape_prior_scale)
-
-    sh = shape_current
-    ll_cur = count_loglik(sh); lp_cur = logpdf(prior_dist, sh)
-    n_acc = 0
-    for _ in 1:n_steps
-        sh_prop = sh * exp(randn() * scale)
-        (sh_prop < 0.5 || sh_prop > 50.0) && continue
-        ll_prop = count_loglik(sh_prop); lp_prop = logpdf(prior_dist, sh_prop)
-        if log(rand()) < (ll_prop - ll_cur) + (lp_prop - lp_cur) + (log(sh_prop) - log(sh))
-            sh = sh_prop; ll_cur = ll_prop; lp_cur = lp_prop; n_acc += 1
-        end
-    end
-    new_scale = adapt ? clamp(scale * exp(0.5 * (n_acc / n_steps - 0.3)), 0.002, 1.0) : scale
-    return (sh, new_scale)
+    totals = [_collapsed_kn(s; cluster_mask = cluster_masks === nothing ? nothing : cluster_masks[i])
+              for (i, s) in enumerate(states)]
+    filter!(t -> t[1] > 0, totals)
+    totals_loglik(sh) = sum(logpdf(NegativeBinomial(K * sh, sh / (sh + μ)), N) for (K, N) in totals)
+    return _hyper_walk(totals_loglik, shape_current, 0.5, 50.0, prior_dist, scale; n_steps, adapt)
 end
