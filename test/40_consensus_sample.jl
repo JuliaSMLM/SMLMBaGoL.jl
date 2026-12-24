@@ -28,8 +28,9 @@ end
 @testset "statistics by label in one pass" begin
     rng = Xoshiro(3)
     locs = [SMLMData.Emitter2DFit{Float64}(rand(rng), rand(rng), 1000.0, 0.0, 0.01, 0.02, 0.0, 0.0; σ_xy = 5e-5) for _ in 1:60]
-    precs = S.precompute_loc_precisions(locs)
     z = rand(rng, Int16[2, 3, 7, 11], 60); labels = sort(unique(z))
-    @test S._stats_by_label(z, labels, precs) ==
-          [foldl(S.add_loc, precs[z .== lab]; init = ClusterStats()) for lab in labels]
+    @test all(zip(S._stats_by_label(z, labels, locs), labels)) do (cs, lab)
+        plain = foldl(S.add_loc, locs[z .== lab]; init = ClusterStats())
+        cs.n == plain.n && cs.Λ ≈ plain.Λ && cs.η ≈ plain.η && cs.quad ≈ plain.quad && cs.log_det_sum ≈ plain.log_det_sum
+    end
 end

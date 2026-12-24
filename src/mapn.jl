@@ -369,21 +369,23 @@ end
 # ============================================================================
 
 """
-    _stats_by_label(assignments, labels, precs) -> Vector
+    _stats_by_label(assignments, labels, locs) -> Vector
 
 Sufficient statistics of the cluster with each of the sorted `labels`, in one pass over the
 localizations.
 """
 function _stats_by_label(assignments::Vector{Int16}, labels::Vector{Int16},
-                         precs::Vector{<:AbstractLocPrecision})
+                         locs::Vector{<:SMLMData.AbstractEmitter})
     index = zeros(Int, last(labels) + 1)             # of label l at l + 1 (0 = unassigned)
     for (k, lab) in enumerate(labels)
         index[lab + 1] = k
     end
-    stats = fill(empty_cluster(precs), length(labels))
+    stats = fill(ClusterStats(), length(labels))
+    # From the localizations, not from precomputed precisions: with correlated uncertainties
+    # the compiler fuses the two sums differently, which changes the last digit of a position.
     @inbounds for i in eachindex(assignments)
         k = index[assignments[i] + 1]
-        stats[k] = add_loc(stats[k], precs[i])
+        stats[k] = add_loc(stats[k], locs[i])
     end
     return stats
 end
@@ -439,8 +441,7 @@ function estimate_mapn_overlap(
     end
 
     N = length(locs)
-    precs = precompute_loc_precisions(locs)
-    dahl_cs = _stats_by_label(dahl_assignments, dahl_labels, precs)
+    dahl_cs = _stats_by_label(dahl_assignments, dahl_labels, locs)
 
     # Filter to samples with K = K_dahl
     map_indices = findall(k -> k == K_dahl, ks)
@@ -465,7 +466,7 @@ function estimate_mapn_overlap(
         total_overlap < div(N, 2) && continue
         n_used += 1
 
-        sample_cs = _stats_by_label(s, sample_labels, precs)
+        sample_cs = _stats_by_label(s, sample_labels, locs)
 
         # Per-cluster overlap gate: only include well-matched clusters
         for (ki, j) in enumerate(assignment)
