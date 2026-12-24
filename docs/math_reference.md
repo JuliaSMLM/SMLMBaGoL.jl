@@ -544,9 +544,13 @@ the single-step per-state `_update_mu_collapsed`/`_update_shape_collapsed` in
 
 ### 8.1 Dahl consensus (preferred default)
 
-$$z_{\text{Dahl}} = \arg\min_t \sum_{i<j}\left(\mathbf{1}[z_i^t = z_j^t] - \text{PSM}_{ij}\right)^2$$
+$$z_{\text{Dahl}} = \arg\min_t \sum_{i<j}\left(\mathbf{1}[z_i^t = z_j^t] - \text{PSM}_{ij}\right)^2
+= \arg\min_t \sum_{i<j,\; z_i^t = z_j^t}\left(1 - 2\,\text{PSM}_{ij}\right),$$
 
-**Code:** `estimate_dahl(samples, locs, psm)` in `src/mapn.jl`.
+since the two sums differ by $\sum_{i<j}\text{PSM}_{ij}^2$, which is the same for every sample. The second runs over
+the pairs within clusters only. Samples closer than the rounding of the sums are ranked by the first.
+
+**Code:** `estimate_dahl(samples, locs, psm)`, `_closest_to_psm` in `src/mapn.jl`.
 
 ### 8.2 Overlap-Hungarian matching
 
