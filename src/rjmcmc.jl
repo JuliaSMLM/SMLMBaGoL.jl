@@ -965,6 +965,7 @@ function _run_bagol_collapsed(
 
     @sync for pid in pid_order
         Threads.@spawn _with_rng(part_rngs[pid]) do
+            foreach(_finish!, partition_accumulators[pid])
             partition = partitions[pid]
             ps_acc = partition_samples[pid]
             psm_acc = partition_psms[pid]
