@@ -264,7 +264,7 @@ end
 `n_steps` multiplicative random-walk MH steps for one positive hyperparameter in `[lo, hi]`.
 
 The conditional posterior is tight when there are many clusters, so a large fixed scale
-rejects almost everything (stepwise, stuck behaviour): `adapt` tunes the scale.
+rejects almost everything (stepwise, stuck behavior): `adapt` tunes the scale.
 """
 function _hyper_walk(loglik, x::Float64, lo::Float64, hi::Float64,
                      prior_dist::UnivariateDistribution, scale::Float64;
