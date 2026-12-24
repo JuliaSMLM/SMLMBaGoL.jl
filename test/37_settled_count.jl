@@ -67,6 +67,14 @@ end
         @test state.n_active == fresh.n_active
         @test S._total_spatial_lml(state) ≈ S._total_spatial_lml(fresh)
     end
+    # the return type is inferred for every spatial and allocation model
+    imap = S.build_intensity_map(locs, S.UniformSpatialPrior(locs); bandwidth = 0.2)
+    for sp in (FlatSpatial(la), LocmixSpatial(locs), IntensitySpatial(imap, 5)),
+        am in (DMAllocation(nothing), DecoupledAllocation(), CategoricalAllocation())
+        state = S.initialize_from_assignments([1, 1, 1, 2, 2], locs; sp, am)
+        @test (@inferred S.propose_split_merge!(state, locs, 3.0, 2.0, 2.0)) isa
+              Tuple{Bool,Symbol}
+    end
     # one attempt per ten expected emitters, at least one
     @test S._n_split_merge(50, 50.0) == 1
     @test S._n_split_merge(1000, 10.0) == 10

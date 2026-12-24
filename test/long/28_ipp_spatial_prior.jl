@@ -143,12 +143,18 @@ import SMLMSim
             μ = 3.0, shape = 2.0, ρ = 3.0, K_max = 4,
             n_steps_per_state = 30_000, n_mcmc_iterations = 100_000, mcmc_burn_in = 2_000)
         @test res.label_multiplicity === :factorial
+        # These two checks guard the map (it must reach the sampler as it enters the target)
+        # and birth/death. Without the map in the sampler the bound is 0.007 and the count
+        # below is off by 0.028; without birth/death's labeling factor, 0.005 and 0.018. They
+        # miss most errors in split/merge: test/37_settled_count.jl runs that move alone.
         # The Wald p-value also rejects :flat in 9 of 12 seeds while TV stays ~4e-4.
         # Bound the upper 95% confidence limit of one-step TV instead: pi'P - pi'.
         # The bound is sampling noise and falls as 1/sqrt(n_steps_per_state).
         @test res.wald.tv_upper_95 < 0.003
-        # long-run K marginal matches the exact posterior
-        @test res.k_test.verdict == :pass
+        # The long-run share of each K matches the exact posterior. Over 48 seeds the share
+        # scatters by 0.0015, so the limit is four times that. The verdict of k_test is not
+        # used: it tests at the 5% level, so 1 seed in 20 fails it with nothing wrong.
+        @test all(abs(r.p_hat - r.p_exact) < 0.006 for r in values(res.k_test.per_k))
     end
 
     @testset "run_bagol :ipp: degenerate field, k_prior, motion, finder forwarding" begin

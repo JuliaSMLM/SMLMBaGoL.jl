@@ -665,8 +665,9 @@ end
 
 Draw two localizations that could share an emitter: `i` uniformly, then `j` among the others
 with weight `exp(-d²/2)`, where `d²` is their squared distance in units of the variance of
-their difference (the weight is 0.5 on average for two localizations of one emitter). `j` is drawn by
-rejection; `j = 0` when `length(locs)` draws found none, which happens for an isolated `i`.
+their difference (the weight is 0.5 on average for two localizations of one emitter). `j` is
+drawn by rejection; `j = 0` when `length(locs)` draws found none, which happens for an
+isolated `i`.
 
 The draw uses the localizations only, never the current grouping, so its probability is the
 same for a split and for the merge that undoes it.
@@ -686,7 +687,7 @@ end
 # One split/merge attempt per this many emitters expected in the piece. An attempt starts at a
 # random localization, so a wrongly split emitter among K gets about n_attempts/2K offers of a
 # merge per selection: about 25 in the 500 selections of a default burn-in, whatever K is.
-# Simulated pieces of 20 to 100 emitters settled as well with 5, 10 and 20 here.
+# Simulated pieces of 40 to 100 emitters settled as well with 5, 10 and 20 here.
 const _EMITTERS_PER_SM_ATTEMPT = 10
 
 """
@@ -716,8 +717,9 @@ Split/merge move with |ΔK| = 1 (Jain & Neal 2004) on two neighboring localizati
    and for the merge that undoes it, minus the same sum.
 
 The pair decides between split and merge and is as likely before the move as after it, so
-neither the choice of the pair nor of the direction enters the ratio. Choosing neighbors matters: with a pair of clusters drawn from all
-K(K-1)/2, a wrongly split emitter was offered its merge about twice in K² merge attempts.
+neither the choice of the pair nor of the direction enters the ratio. Choosing neighbors
+matters: with a pair of clusters drawn from all K(K-1)/2, a wrongly split emitter was offered
+its merge about twice in K² merge attempts.
 
 Returns (accepted, move_type) where move_type is :split or :merge.
 """
