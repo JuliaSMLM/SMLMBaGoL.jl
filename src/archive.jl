@@ -292,17 +292,10 @@ function _reconstruct_state(assignments::Vector{Int16},
         end
     end
 
-    n_active = count(active)
-    N = length(assignments)
     _loc_precs = precompute_loc_precisions(locs)
-    max_K = max(N, 16)
     # The header records the spatial-model kind, but not allocation or K-prior gating.
     # Reconstruction is for accumulator replay; it cannot reproduce a sampling target.
     sp = spatial === nothing ? FlatSpatial(log_area) : spatial
-    return CollapsedState(assignments, clusters, active, n_active,
-                          sp, DMAllocation(),
-                          _uses_poisson_k_prior(sp),
-                          _loc_precs, collect(1:N), Vector{Int}(undef, max_K),
-                          Vector{Float64}(undef, max_K + 1),
-                          similar(assignments), similar(clusters), similar(active))
+    return CollapsedState(assignments, clusters, active, sp, DMAllocation(),
+                          _uses_poisson_k_prior(sp), _loc_precs)
 end

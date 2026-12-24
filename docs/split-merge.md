@@ -77,6 +77,15 @@ A split is accepted with probability $\min(1, R)$ and a merge with $\min(1, 1/R)
 
 The state changes only on acceptance.
 
+All terms but $\log q_{\text{scan}}$ are `_log_target_split`, shared with birth/death. When $\gamma$ follows the shape
+$\alpha$ (`gamma=nothing`, the default), $\Delta_{\text{partition}} + \Delta_{\text{count}}$ is computed in closed form
+(`_log_counts_split`): the $\Gamma(K\alpha)$ and $\Gamma(N + K\alpha)$ of the two cancel and leave one factor per cluster,
+
+$$\Delta_{\text{partition}} + \Delta_{\text{count}} = \alpha\log\frac{\alpha}{\alpha+\mu} +
+\log\frac{\Gamma(n_A+\alpha)\,\Gamma(n_B+\alpha)}{\Gamma(n_A+n_B+\alpha)\,\Gamma(\alpha)} .$$
+
+With a fixed $\gamma$, or without the DM prior, they do not cancel and both terms are computed as in the table.
+
 ---
 
 ## Key invariants

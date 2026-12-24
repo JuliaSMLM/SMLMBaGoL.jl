@@ -131,20 +131,12 @@ function initialize_multicue_state(multi_precs::Vector{<:MultiLocPrecision},
                                    feature_set::FeatureSet;
                                    am::AbstractAllocationModel=DMAllocation(),
                                    use_poisson_k_prior::Bool=_uses_poisson_k_prior(feature_set))
-    N = length(multi_precs)
     cs = empty_cluster(multi_precs)
     for mlp in multi_precs
         cs = add_loc(cs, mlp)
     end
-    assignments = fill(Int16(1), N)
-    clusters = [cs]
-    active = BitVector([true])
-    max_K = max(N, 16)
-    return CollapsedState(assignments, clusters, active, 1, feature_set, am,
-                          use_poisson_k_prior, multi_precs,
-                          collect(1:N), Vector{Int}(undef, max_K),
-                          Vector{Float64}(undef, max_K + 1),
-                          similar(assignments), similar(clusters), similar(active))
+    return CollapsedState(fill(Int16(1), length(multi_precs)), [cs], BitVector([true]),
+                          feature_set, am, use_poisson_k_prior, multi_precs)
 end
 
 """
