@@ -369,23 +369,23 @@ end
 # ============================================================================
 
 """
-    _stats_by_label(assignments, labels, locs) -> Vector
+    _stats_by_label(assignments, labels, loc_precs) -> Vector
 
 Sufficient statistics of the cluster with each of the sorted `labels`, in one pass over the
-localizations.
+localizations' precomputed precisions. Only additions in index order remain in the loop, so for
+the same precisions the sums do not depend on how the compiler arranges it.
 """
 function _stats_by_label(assignments::Vector{Int16}, labels::Vector{Int16},
-                         locs::Vector{<:SMLMData.AbstractEmitter})
-    index = zeros(Int, last(labels) + 1)             # of label l at l + 1 (0 = unassigned)
+                         loc_precs::Vector{<:LocPrecision})
+    offset = 1 - Int(first(labels))
+    index = zeros(Int, last(labels) + offset)        # of label l at l + offset
     for (k, lab) in enumerate(labels)
-        index[lab + 1] = k
+        index[lab + offset] = k
     end
     stats = fill(ClusterStats(), length(labels))
-    # From the localizations, not from precomputed precisions: with correlated uncertainties
-    # the compiler fuses the two sums differently, which changes the last digit of a position.
-    @inbounds for i in eachindex(assignments)
-        k = index[assignments[i] + 1]
-        stats[k] = add_loc(stats[k], locs[i])
+    for i in eachindex(assignments)
+        k = index[assignments[i] + offset]
+        stats[k] = add_loc(stats[k], loc_precs[i])
     end
     return stats
 end
@@ -423,6 +423,9 @@ function estimate_mapn_overlap(
     min_overlap_frac::Float64 = 0.5
 )
     isempty(samples) && error("No assignment samples")
+    N = length(locs)
+    all(z -> length(z) == N, samples) && length(dahl_assignments) == N || throw(DimensionMismatch(
+        "the template and every assignment sample must have one label for each of the $N localizations"))
 
     # Dahl K and labels
     dahl_labels = sort!(unique(dahl_assignments))
@@ -440,8 +443,8 @@ function estimate_mapn_overlap(
         return SMLMData.Emitter2DFit{Float64}[], posterior_k
     end
 
-    N = length(locs)
-    dahl_cs = _stats_by_label(dahl_assignments, dahl_labels, locs)
+    loc_precs = precompute_loc_precisions(locs)
+    dahl_cs = _stats_by_label(dahl_assignments, dahl_labels, loc_precs)
 
     # Filter to samples with K = K_dahl
     map_indices = findall(k -> k == K_dahl, ks)
@@ -466,7 +469,7 @@ function estimate_mapn_overlap(
         total_overlap < div(N, 2) && continue
         n_used += 1
 
-        sample_cs = _stats_by_label(s, sample_labels, locs)
+        sample_cs = _stats_by_label(s, sample_labels, loc_precs)
 
         # Per-cluster overlap gate: only include well-matched clusters
         for (ki, j) in enumerate(assignment)
@@ -754,6 +757,8 @@ sums, the full distance decides, so the choice is always the one the full distan
 """
 function _closest_to_psm(samples::Vector{Vector{Int16}}, psm::Matrix{Float64})
     n = size(psm, 1)
+    all(z -> length(z) == n, samples) || throw(DimensionMismatch(
+        "every assignment sample must have one label for each of the $n rows of the similarity matrix"))
     # Each sum has at most M = n(n-1)/2 terms of size at most 1, hence a rounding error below
     # M² eps(); four sums and their terms enter a comparison.
     tol = 6 * eps() * (n * (n - 1) / 2)^2
@@ -763,13 +768,15 @@ function _closest_to_psm(samples::Vector{Vector{Int16}}, psm::Matrix{Float64})
     latest = Int[]
     best_idx, best = 1, Inf
     for (t, z) in enumerate(samples)
-        resize!(latest, maximum(z; init = Int16(0)) + 1)
+        lowest, highest = extrema(z; init = (Int16(0), Int16(0)))
+        offset = 1 - Int(lowest)                     # label l is at l + offset
+        resize!(latest, highest + offset)
         fill!(latest, 0)
         d = 0.0
         @inbounds for j in eachindex(z)
-            i = latest[z[j] + 1]
+            i = latest[z[j] + offset]
             previous[j] = i
-            latest[z[j] + 1] = j
+            latest[z[j] + offset] = j
             while i != 0
                 d += 1 - 2 * psm[i, j]
                 i = previous[i]
