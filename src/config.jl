@@ -26,10 +26,9 @@ not config fields.
   localizations) in both its spatial area and its Poisson K prior, so they cancel at
   fixed ρ, and ρ ~ Gamma(a + ΣK_i, 1/(b + ΣA_i)) over all active clusters: the emitter
   density.
-  The default prior Gamma(2, 1) acts as 1 μm² of pseudo-area: negligible on whole cells,
-  material on fields below a few μm² (use the bare `run_bagol` keyword
-  `ρ_prior_rate`; it is not a config field). The single-chain
-  `run_collapsed_chain` update is unchanged.
+  The default prior on ρ is Gamma(2, b) with b = 300 σ² (the median σ_x·σ_y of the
+  localizations): negligible on fields of many emitters. To change it, use the bare
+  `run_bagol` keyword `ρ_prior_rate`; it is not a config field.
   For fully fixed hyperparameters, set both `learn_distribution=false` and
   `learn_rho=false`.
 - `rho=nothing`: Initial ρ in emitters per unit area. If provided with
@@ -60,7 +59,9 @@ not config fields.
 # Partitioning
 - `partition_sigma=3.0`: DBSCAN threshold in sigma units (Inf=no partitioning)
 - `min_partition_size=0`: Minimum locs per partition
-- `max_partition_size=1000`: METIS-split partitions larger than this
+- `max_partition_size=1000`: METIS-split partitions larger than this, except those no wider
+  than about one emitter. With many localizations per emitter, raise it to about 12 times
+  that number (2500 at 200)
 - `skip_partition_size=typemax(Int)`: Skip partitions larger than this
 - `overlap=:auto`: Overlap width for bisected partitions (`:auto` or Float64 in μm)
 - `bridge_ratio=0.0`: Optional bridge refinement strength for DBSCAN clusters
@@ -69,7 +70,8 @@ not config fields.
 # Uncertainty Correction (standalone; 0 in the integrated pipeline)
 - `se_adjust=:auto`: Deliberately differs from the bare keyword default `0.0`, so
   bare and test calls do not run the finder. `:auto` runs the finder
-  (`estimate_se_adjust`) and uses τ̂ (skipped if the SMLD is already σ-corrected).
+  (`estimate_se_adjust`) and uses τ̂ (skipped if the SMLD is already σ-corrected). It applies
+  only a τ below the finder's 8 nm start and stops with an error otherwise.
   The finder's internal BaGoL E-steps use
   this config's partitioning and model settings; `n_iterations`/`burn_in` stay the
   finder's own. `:auto` is not supported with `motion=:linear` (throws; give a numeric

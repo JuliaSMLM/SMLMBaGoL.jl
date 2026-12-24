@@ -53,6 +53,15 @@ struct CategoricalAllocation <: AbstractAllocationModel end
 @inline partition_prior(::DecoupledAllocation, state, N, shape) = 0.0
 @inline partition_prior(::CategoricalAllocation, state, N, shape) = -Float64(N) * log(Float64(state.n_active))
 
+# Change of the log partition prior when one of K clusters splits into parts of n_a and n_b.
+_partition_prior_split(::DMAllocation, K::Int, N::Int, γ::Float64, n_a::Int, n_b::Int) =
+    loggamma((K + 1) * γ) - loggamma(K * γ) - loggamma(γ) -
+    loggamma(N + (K + 1) * γ) + loggamma(N + K * γ) +
+    loggamma(n_a + γ) + loggamma(n_b + γ) - loggamma(n_a + n_b + γ)
+_partition_prior_split(::DecoupledAllocation, K::Int, N::Int, γ::Float64, n_a::Int, n_b::Int) = 0.0
+_partition_prior_split(::CategoricalAllocation, K::Int, N::Int, γ::Float64, n_a::Int, n_b::Int) =
+    -N * log((K + 1) / K)
+
 """MH correction factor for Gibbs allocation (DM ratio or 1.0)."""
 @inline mh_correction(::DMAllocation, n_new, n_old, γ) = min(1.0, (n_new + γ) / (n_old + γ))
 @inline mh_correction(::DecoupledAllocation, n_new, n_old, γ) = 1.0
@@ -368,6 +377,20 @@ _data_scaled_rho_start(::AbstractSpatialModel) = false
 _data_scaled_rho_start(::FlatSpatial) = true
 _data_scaled_rho_start(::IntensitySpatial) = true
 
+# Rate b (μm²) of the Gamma(a, b) prior on the emitter density ρ when none is given: an area
+# without emitters, set by the localization uncertainty (median σ², in x and y) rather than
+# in absolute units, so the answer does not depend on the size of the field or on the length
+# unit. It is small against any field of many emitters and large against the scatter of one
+# emitter, whose own bounding box would otherwise be read as a tiny, very dense field.
+const _RHO_PRIOR_RATE_SIGMA2 = 300.0
+_rho_prior_rate(rate::Real, locs) = Float64(rate)
+_rho_prior_rate(::Nothing, locs) =
+    _RHO_PRIOR_RATE_SIGMA2 * median(Float64(l.σ_x) * Float64(l.σ_y) for l in locs)
+
+# Without a Poisson K prior (:locmix) ρ is not in the target and keeps its start value:
+# report NaN, not a number that reads as a measured density.
+_reported_rho(state::CollapsedState, ρ::Float64) = _uses_poisson_k_prior(state) ? ρ : NaN
+
 function _initial_rho(rho, use_data_start::Bool, N, μ0, A, a, b)
     return rho !== nothing ? Float64(rho) : use_data_start ? N / (μ0 * A) : a / b
 end
@@ -602,7 +625,7 @@ Returns the log probability of the given allocation (product of conditional
 assignment probabilities for members 3..m).
 """
 function _log_sequential_allocation(member_indices::Vector{Int},
-                                     is_in_b::Vector{Bool},
+                                     is_in_b::AbstractVector{Bool},
                                      loc_precs::Vector{<:AbstractLocPrecision},
                                      sp::AbstractSpatialModel,
                                      γ::Float64)
@@ -638,137 +661,65 @@ function _log_sequential_allocation(member_indices::Vector{Int},
 end
 
 """
-    _do_sequential_split!(state, parent_slot, locs, γ; n_restricted_scans=0)
+    _neighbor_pair(locs) -> (i, j)
 
-Split `parent_slot` using sequential predictive allocation with random seeds,
-optionally followed by restricted Gibbs scans (Jain-Neal improvement).
+Draw two localizations that could share an emitter: `i` uniformly, then `j` among the others
+with weight `exp(-d²/2)`, where `d²` is their squared distance in units of the variance of
+their difference (the weight is 0.5 on average for two localizations of one emitter). `j` is
+drawn by rejection; `j = 0` when `length(locs)` draws found none, which happens for an
+isolated `i`.
 
-Two members are randomly selected as seeds (one for each sub-cluster),
-ensuring all binary partitions are reachable. Remaining members are processed
-in canonical (sorted by loc index) order for reproducible proposal density.
-
-With `n_restricted_scans > 0`: the sequential allocation serves as a "launch
-state," then `n_restricted_scans - 1` intermediate Gibbs sweeps improve the
-allocation, and one final sweep produces the proposal with computable density.
-Only the final sweep's density enters the MH ratio (intermediate sweeps are free).
-
-Returns (new_slot, log_q, member_indices, is_in_b).
+The draw uses the localizations only, never the current grouping, so its probability is the
+same for a split and for the merge that undoes it.
 """
-function _do_sequential_split!(state::CollapsedState, parent_slot::Int,
-                                locs::Vector{<:SMLMData.AbstractEmitter},
-                                γ::Float64;
-                                n_restricted_scans::Int = 5)
-    loc_precs = state._loc_precs
-    sp = state.spatial
+function _neighbor_pair(locs::Vector{<:SMLMData.AbstractEmitter})
     N = length(locs)
-
-    # Collect member indices
-    member_indices = Int[]
-    @inbounds for loc_idx in 1:N
-        if state.assignments[loc_idx] == parent_slot
-            push!(member_indices, loc_idx)
-        end
+    i = rand(1:N)
+    a = locs[i]
+    for _ in 1:N
+        j = rand(1:N)
+        j == i && continue
+        rand() < exp(-_pair_distance²(a, locs[j]) / 2) && return i, j
     end
-    m = length(member_indices)
-
-    # Need at least 2 members to split
-    if m < 2
-        return -1, -Inf, member_indices, Bool[]
-    end
-
-    # Randomly select two seed locs from cluster members.
-    s1 = rand(1:m)
-    member_indices[1], member_indices[s1] = member_indices[s1], member_indices[1]
-    s2 = rand(2:m)
-    member_indices[2], member_indices[s2] = member_indices[s2], member_indices[2]
-    # Canonical ordering of remaining members for reproducible proposal density
-    if m > 2
-        sort!(@view member_indices[3:m])
-    end
-
-    # Allocate new slot
-    new_slot = _find_inactive_slot(state)
-
-    # Seeds: position 1 → A (stays), position 2 → B (new)
-    is_in_b = falses(m)
-    is_in_b[2] = true
-
-    cs_a = add_loc(empty_cluster(loc_precs), loc_precs[member_indices[1]])
-    cs_b = add_loc(empty_cluster(loc_precs), loc_precs[member_indices[2]])
-    log_q = 0.0
-
-    # Sequential allocation for remaining members (launch state)
-    for idx in 3:m
-        loc_idx = member_indices[idx]
-        lp = loc_precs[loc_idx]
-
-        # Predictive-only allocation (no DM weighting)
-        log_pred_a = spatial_pred(cs_a, lp, sp)
-        log_pred_b = spatial_pred(cs_b, lp, sp)
-
-        max_lp = max(log_pred_a, log_pred_b)
-        p_b = exp(log_pred_b - max_lp) / (exp(log_pred_a - max_lp) + exp(log_pred_b - max_lp))
-        p_b = clamp(p_b, 1e-300, 1.0 - 1e-300)
-
-        # Sample
-        if rand() < p_b
-            cs_b = add_loc(cs_b, lp)
-            is_in_b[idx] = true
-            log_q += log(p_b)
-        else
-            cs_a = add_loc(cs_a, lp)
-            log_q += log(1.0 - p_b)
-        end
-    end
-
-    # Restricted Gibbs scans (Jain-Neal improvement)
-    if n_restricted_scans > 0
-        # Intermediate scans: improve allocation without tracking density
-        for _ in 1:(n_restricted_scans - 1)
-            cs_a, cs_b, _ = _restricted_gibbs_sweep!(is_in_b, cs_a, cs_b,
-                member_indices, loc_precs, sp, γ, false, state.allocation)
-        end
-        # Final scan: sample new allocation + track density
-        # This density REPLACES the sequential allocation density
-        cs_a, cs_b, log_q = _restricted_gibbs_sweep!(is_in_b, cs_a, cs_b,
-            member_indices, loc_precs, sp, γ, true, state.allocation)
-    end
-
-    # Apply the allocation to the state
-    # Rebuild parent (A) from scratch, build new (B)
-    state.clusters[parent_slot] = zero(eltype(state.clusters))
-    new_cs = zero(eltype(state.clusters))
-    @inbounds for idx in 1:m
-        loc_idx = member_indices[idx]
-        lp = loc_precs[loc_idx]
-        if is_in_b[idx]
-            new_cs = add_loc(new_cs, lp)
-            state.assignments[loc_idx] = Int16(new_slot)
-        else
-            state.clusters[parent_slot] = add_loc(state.clusters[parent_slot], lp)
-        end
-    end
-    _activate_cluster!(state, new_slot, new_cs)
-
-    return new_slot, log_q, member_indices, is_in_b
+    return i, 0
 end
 
+# One split/merge attempt per this many emitters expected in the piece. An attempt starts at a
+# random localization, so a wrongly split emitter among K gets about n_attempts/2K offers of a
+# merge per selection: about 25 in the 500 selections of a default burn-in, whatever K is.
+# Simulated pieces of 40 to 100 emitters settled as well with 5, 10 and 20 here.
+const _EMITTERS_PER_SM_ATTEMPT = 10
+
 """
-    propose_split_merge!(state, locs, μ, shape, ρ; n_restricted_scans=0) -> (Bool, Symbol)
+    _n_split_merge(n_locs, μ) -> Int
 
-RJMCMC split/merge with |ΔK|=1 proposals and computable proposal densities.
+Split/merge attempts per split/merge selection: one per $(_EMITTERS_PER_SM_ATTEMPT) emitters
+expected in the piece (`n_locs / μ`), at least one. It depends on μ, which these moves hold
+fixed, and never on the grouping: a number that followed the current K would change the target.
+"""
+_n_split_merge(n_locs::Int, μ::Float64) =
+    max(1, round(Int, n_locs / (_EMITTERS_PER_SM_ATTEMPT * μ)))
 
-1. Randomly choose split (K→K+1) or merge (K→K-1) with equal probability.
-   Boundary: K=1 always split, K≥N always merge.
-2. Execute one split or merge with Jain-Neal restricted Gibbs scans.
-3. Accept/reject with full MH ratio:
+"""
+    propose_split_merge!(state, locs, μ, shape, ρ; n_restricted_scans=5) -> (Bool, Symbol)
 
-   log α = Δ_spatial + Δ_partition + Δ_proposal + Δ_count + Δ_K_prior + Δ_move_type
+Split/merge move with |ΔK| = 1 (Jain & Neal 2004) on two neighboring localizations.
 
-For FlatSpatial, the legacy Poisson(ρA) K prior contributes
-Δ_K_prior = log_prior_k_poisson(K',ρ,A) - log_prior_k_poisson(K,ρ,A).
-For LocmixSpatial, Δ_K_prior = 0 because the documented locmix target has no
-separate K prior.
+1. Draw two neighbors `i`, `j` ([`_neighbor_pair`](@ref)). In the same cluster: split it, with
+   `i` and `j` as the seeds of the two parts. In different clusters: merge the two.
+2. Launch: allocate the other members between the seeds one after another, then
+   `n_restricted_scans - 1` restricted Gibbs scans. A split takes one more scan as its
+   proposal; a merge needs the density of that scan reaching the present two clusters.
+3. Accept/reject. For a split
+
+   log α = Δ_spatial + Δ_partition + Δ_count + Δ_K_prior + Δ_Kfac - log(density of the scan)
+
+   and for the merge that undoes it, minus the same sum.
+
+The pair decides between split and merge and is as likely before the move as after it, so
+neither the choice of the pair nor of the direction enters the ratio. Choosing neighbors
+matters: with a pair of clusters drawn from all K(K-1)/2, a wrongly split emitter was offered
+its merge about twice in K² merge attempts.
 
 Returns (accepted, move_type) where move_type is :split or :merge.
 """
@@ -778,220 +729,102 @@ function propose_split_merge!(state::CollapsedState,
                                n_restricted_scans::Int = 5)
     N = length(locs)
     N < 2 && return false, :split
-    K = state.n_active
-    A = spatial_area(state.spatial)
+    i, j = _neighbor_pair(locs)
+    j == 0 && return false, :split
 
-    # Choose split or merge with boundary handling
-    # b_K = P(proposing split at K), d_K = P(proposing merge at K)
-    if K <= 1
-        do_split = true
-        b_K = 1.0
-    elseif K >= N
-        do_split = false
-        b_K = 0.0
-    else
-        do_split = rand() < 0.5
-        b_K = 0.5
+    slot_a = state.assignments[i]
+    slot_b = state.assignments[j]
+    do_split = slot_a == slot_b
+    move_type = do_split ? :split : :merge
+
+    loc_precs = state._loc_precs
+    sp = state.spatial
+    am = state.allocation
+    γ = dm_gamma(am, Float64(shape))
+
+    # The seeds first, then the other members in index order: the same list in both directions.
+    members = [i, j]
+    @inbounds for l in 1:N
+        (l == i || l == j) && continue
+        z = state.assignments[l]
+        (z == slot_a || z == slot_b) && push!(members, l)
     end
-    d_K = 1.0 - b_K
 
-    # Save state for potential rollback
-    _save_rollback!(state)
-    old_n_active = K
-    old_len = length(state.clusters)
+    launch, launch_a, launch_b = _sample_sequential_launch(members, loc_precs, sp, γ)
+    for _ in 1:(n_restricted_scans - 1)
+        launch_a, launch_b, _ = _restricted_gibbs_sweep!(launch, launch_a, launch_b,
+            members, loc_precs, sp, γ, false, am)
+    end
 
-    γ = dm_gamma(state.allocation, Float64(shape))
+    # in_b: the two-cluster side of the move, proposed by a split and undone by a merge.
+    # log_q: the density with which a split produces it.
+    if do_split
+        in_b = launch
+        log_q = if n_restricted_scans > 0
+            _restricted_gibbs_sweep!(in_b, launch_a, launch_b,
+                members, loc_precs, sp, γ, true, am)[3]
+        else
+            _log_sequential_allocation(members, in_b, loc_precs, sp, γ)
+        end
+    else
+        in_b = BitVector(state.assignments[l] == slot_b for l in members)
+        log_q = if n_restricted_scans > 0
+            _restricted_gibbs_transition_density(launch, in_b, launch_a, launch_b,
+                members, loc_precs, sp, γ, am)
+        else
+            _log_sequential_allocation(members, in_b, loc_precs, sp, γ)
+        end
+    end
 
-    # Compute target density components BEFORE the move
-    lml_before = _total_spatial_lml(state)
-    dm_before = partition_prior(state.allocation, state, N, shape)
+    # Statistics of the three clusters involved, summed from their members (no drift).
+    cs_a = cs_b = cs_ab = empty_cluster(loc_precs)
+    @inbounds for (q, l) in enumerate(members)
+        lp = loc_precs[l]
+        cs_ab = add_loc(cs_ab, lp)
+        if in_b[q]
+            cs_b = add_loc(cs_b, lp)
+        else
+            cs_a = add_loc(cs_a, lp)
+        end
+    end
 
-    log_q_fwd = 0.0  # log forward structural proposal density
-    log_q_rev = 0.0  # log reverse structural proposal density
+    # log of the MH ratio for the split, from K₁ clusters to K₁ + 1; a merge inverts it.
+    K₁ = do_split ? state.n_active : state.n_active - 1
+    log_split = spatial_ml(cs_a, sp) + spatial_ml(cs_b, sp) - spatial_ml(cs_ab, sp) +
+                _partition_prior_split(am, K₁, N, γ, Int(cs_a.n), Int(cs_b.n)) +
+                _log_count_posterior(K₁ + 1, N, shape, μ) -
+                _log_count_posterior(K₁, N, shape, μ) - log_q
+    # Poisson K prior only under flat/IPP spatial models. Under locmix, the NegBin count model
+    # + DM partition prior fully specify P(K,z); no separate K prior per docs/math_reference.md.
+    if _uses_poisson_k_prior(state)
+        A = spatial_area(sp)
+        log_split += log_prior_k_poisson(K₁ + 1, ρ, A) - log_prior_k_poisson(K₁, ρ, A)
+        # ---- K! occupied-label multiplicity correction (K-changing move) ----
+        # The coherent Poisson-emitter posterior over K carries the K! labeling factor that
+        # the canonical (T1) kernel drops; equivalently, this cancels the Poisson K prior's
+        # −log K!: log (K₁+1)! − log K₁!. :locmix (pK ≡ 1) leaves it out by modeling choice
+        # (K ≤ N, so a K!-weighted :locmix target would still be proper). EXACT at fixed
+        # hyperparameters (no e^{λm} carry-through, which only matters when learning μ/shape/ρ).
+        log_split += log(K₁ + 1)
+    end
+    log_α = do_split ? log_split : -log_split
+    (log_α >= 0 || rand() < exp(log_α)) || return false, move_type
 
     if do_split
-        K_new = K + 1
-        move_type = :split
-
-        # Select cluster uniformly at random
-        target_slot = 0
-        count = 0
-        r = rand(1:K)
-        @inbounds for j in eachindex(state.active)
-            if state.active[j]
-                count += 1
-                if count == r
-                    target_slot = j
-                    break
-                end
-            end
+        new_slot = _find_inactive_slot(state)
+        @inbounds for (q, l) in enumerate(members)
+            in_b[q] && (state.assignments[l] = Int16(new_slot))
         end
-
-        # Forward: select (1/K) + split allocation
-        log_q_fwd = -log(Float64(K))
-
-        _, log_q_alloc, member_indices, is_in_b = _do_sequential_split!(
-            state, target_slot, locs, γ;
-            n_restricted_scans = n_restricted_scans)
-
-        if log_q_alloc == -Inf
-            # Can't split (cluster too small)
-            _restore_rollback!(state, old_n_active, old_len)
-            return false, :split
-        end
-        log_q_fwd += log_q_alloc
-
-        # Reverse: uniform pair selection from K+1 clusters
-        log_q_rev = -log(Float64(K_new * (K_new - 1)) / 2.0)
-
-        # Birth/death rate correction: d_{K+1} / b_K
-        d_K_new = K_new >= N ? 1.0 : 0.5
-        Δ_move_type = log(d_K_new) - log(b_K)
+        state.clusters[slot_a] = cs_a
+        _activate_cluster!(state, new_slot, cs_b)
     else
-        K_new = K - 1
-        move_type = :merge
-
-        # Select pair uniformly at random
-        n_pairs = K * (K - 1) ÷ 2
-        pair_idx = rand(1:n_pairs)
-        log_q_fwd = -log(Float64(n_pairs))
-
-        # Enumerate active slots to find the selected pair
-        slot_a, slot_b = 0, 0
-        pair_count = 0
-        @inbounds for j1 in eachindex(state.active)
-            state.active[j1] || continue
-            for j2 in (j1+1):length(state.active)
-                state.active[j2] || continue
-                pair_count += 1
-                if pair_count == pair_idx
-                    slot_a, slot_b = j1, j2
-                    break
-                end
-            end
-            slot_b > 0 && break
+        @inbounds for (q, l) in enumerate(members)
+            in_b[q] && (state.assignments[l] = slot_a)
         end
-
-        # Collect all members of both clusters (sorted by loc index)
-        member_indices = Int[]
-        @inbounds for loc_idx in 1:N
-            a = state.assignments[loc_idx]
-            if a == slot_a || a == slot_b
-                push!(member_indices, loc_idx)
-            end
-        end
-        m_merge = length(member_indices)
-
-        # Random seed selection matching the split's RJMCMC bijection.
-        # Seed density 1/(m(m-1)) appears in both split and merge proposals
-        # as auxiliary variables and cancels in the MH ratio.
-        s1 = rand(1:m_merge)
-        member_indices[1], member_indices[s1] = member_indices[s1], member_indices[1]
-        s2 = rand(2:m_merge)
-        member_indices[2], member_indices[s2] = member_indices[s2], member_indices[2]
-        if m_merge > 2
-            sort!(@view member_indices[3:m_merge])
-        end
-
-        # is_in_b relative to sub-cluster labels:
-        # member[i] goes to sub-B iff in same original cluster as seed_2
-        seed_b_cluster = state.assignments[member_indices[2]]
-        is_in_b = [state.assignments[member_indices[i]] == seed_b_cluster for i in 1:m_merge]
-
-        sp = state.spatial
-
-        # ---- Fix A: merge detailed-balance seed-compatibility guard ----
-        # The reverse split pins seed1→A, seed2→B, so every reachable reverse-split
-        # allocation has seed1 in A (is_in_b[1] == false). The merge draws its two seeds
-        # uniformly with NO one-per-cluster constraint, so both can land in the SAME
-        # pre-merge cluster; then is_in_b[1] == true and the true reverse-split density is
-        # ZERO. _restricted_gibbs_transition_density / _log_sequential_allocation only scan
-        # members 3:m (never the seeds) and would fabricate a POSITIVE reverse density —
-        # a DB violation that lets un-splittable merges accept (over-merge → K biased down).
-        # Guard here so incompatible seeds auto-reject (log_q_rev = -Inf → log_α = -Inf).
-        # Do NOT "optimize" this into resample-seeds-until-compatible: that changes the
-        # seed law 1/(m(m-1)) → 1/(2 n_A n_B) and silently re-breaks DB.
-        # Compute reverse (split) allocation density
-        if is_in_b[1]
-            log_q_alloc_rev = -Inf
-        elseif n_restricted_scans > 0
-            # Jain-Neal: launch → intermediate scans → transition density to current
-            # 1. Sample a launch state via sequential allocation from merged cluster
-            launch_is_in_b, launch_cs_a, launch_cs_b = _sample_sequential_launch(
-                member_indices, state._loc_precs, sp, γ)
-
-            # 2. Run intermediate restricted Gibbs scans on the launch state
-            for _ in 1:(n_restricted_scans - 1)
-                launch_cs_a, launch_cs_b, _ = _restricted_gibbs_sweep!(
-                    launch_is_in_b, launch_cs_a, launch_cs_b,
-                    member_indices, state._loc_precs, sp, γ, false,
-                    state.allocation)
-            end
-
-            # 3. Compute transition density: one Gibbs sweep from intermediate → current
-            log_q_alloc_rev = _restricted_gibbs_transition_density(
-                launch_is_in_b, is_in_b,
-                launch_cs_a, launch_cs_b,
-                member_indices, state._loc_precs, sp, γ,
-                state.allocation)
-        else
-            # No restricted Gibbs: use sequential allocation density (Round 3 behavior)
-            log_q_alloc_rev = _log_sequential_allocation(
-                member_indices, is_in_b, state._loc_precs, sp, γ)
-        end
-
-        # Reverse: select cluster + allocation density (seed density cancels)
-        log_q_rev = -log(Float64(K_new)) + log_q_alloc_rev
-
-        # Execute the merge: move all locs from slot_b into slot_a
-        @inbounds for loc_idx in 1:N
-            if state.assignments[loc_idx] == slot_b
-                lp = state._loc_precs[loc_idx]
-                state.clusters[slot_b] = remove_loc(state.clusters[slot_b], lp)
-                state.clusters[slot_a] = add_loc(state.clusters[slot_a], lp)
-                state.assignments[loc_idx] = Int16(slot_a)
-            end
-        end
+        state.clusters[slot_a] = cs_ab
         _deactivate_cluster!(state, slot_b)
-
-        # Birth/death rate correction: b_{K-1} / d_K
-        b_K_new = K_new <= 1 ? 1.0 : 0.5
-        Δ_move_type = log(b_K_new) - log(d_K)
     end
-
-    # Compute target density components AFTER the move
-    lml_after = _total_spatial_lml(state)
-
-    Δ_spatial = lml_after - lml_before
-    Δ_partition = partition_prior(state.allocation, state, N, shape) - dm_before
-    Δ_proposal = log_q_rev - log_q_fwd
-    Δ_count = _log_count_posterior(K_new, N, shape, μ) -
-              _log_count_posterior(K, N, shape, μ)
-    # Poisson K prior only contributes under flat spatial (legacy path).
-    # Under locmix, the NegBin count model + DM partition prior fully specify
-    # P(K,z); no separate K prior per docs/math_reference.md.
-    Δ_K_prior = if _uses_poisson_k_prior(state)
-        A = spatial_area(state.spatial)
-        log_prior_k_poisson(K_new, ρ, A) - log_prior_k_poisson(K, ρ, A)
-    else
-        0.0
-    end
-    # ---- K! occupied-label multiplicity correction (K-changing move) ----
-    # The coherent Poisson-emitter posterior over K carries the K! labeling factor that
-    # the canonical (T1) kernel drops; equivalently, this cancels the Poisson K prior's
-    # −log K!. Add +[log K_new! − log K!]  (= +log(K+1) for split, −log(K) for merge).
-    # Gated on the Poisson K prior; :locmix (pK ≡ 1) leaves it out by modeling choice
-    # (K ≤ N, so a K!-weighted :locmix target would still be proper). EXACT at fixed
-    # hyperparameters (no e^{λm} carry-through, which only matters when learning μ/shape/ρ).
-    Δ_Kfac = _uses_poisson_k_prior(state) ? (logfactorial(K_new) - logfactorial(K)) : 0.0
-    log_α = Δ_spatial + Δ_partition + Δ_proposal + Δ_count + Δ_K_prior + Δ_move_type + Δ_Kfac
-
-    if log_α >= 0 || rand() < exp(log_α)
-        return true, move_type
-    else
-        _restore_rollback!(state, old_n_active, old_len)
-        return false, move_type
-    end
+    return true, move_type
 end
 
 # ============================================================================

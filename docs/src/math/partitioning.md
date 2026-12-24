@@ -35,9 +35,10 @@ BaGoL run; the partitioning follows the data's natural gaps.*
 
 ## METIS splitting of oversized partitions
 
-Any partition above `max_partition_size` (default 1000) is divided by **METIS** ``k``-way
+Any partition above `max_partition_size` (default 1000; raise it with many localizations per emitter, see the [guide](../guide.md)) is divided by **METIS** ``k``-way
 partitioning on a precision-weighted ``k``-nearest-neighbor affinity graph, keeping every
-MCMC run bounded in size without cutting through dense regions.
+MCMC run bounded in size without cutting through dense regions. A partition no wider than about
+one emitter is not cut: every piece would hold the same emitter.
 
 ## Boundary deduplication
 

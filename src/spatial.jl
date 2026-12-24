@@ -49,6 +49,34 @@ function _require_2d(locs::AbstractVector, caller::AbstractString)
     _throw_3d(bad, caller)
 end
 
+"""
+    _require_valid_fits(locs, caller; zero_sigma=false)
+
+Internal: refuse failed fits at the entry points. Every position must be finite, every σ
+finite and positive, and σ_xy small enough for the covariance to be positive definite. One
+NaN σ used to stop the `:locmix` run with an `InexactError` and to make `:ipp` return one
+emitter per localization without an error. The message gives the count and the first index.
+`zero_sigma=true` lets σ = 0 pass, for the check before `se_adjust` adds τ² to σ².
+"""
+function _require_valid_fits(locs::AbstractVector, caller::AbstractString; zero_sigma::Bool=false)
+    bad = findall(l -> !_valid_fit(l, zero_sigma), locs)
+    isempty(bad) && return nothing
+    i = first(bad); l = locs[i]
+    throw(ArgumentError("$caller: $(length(bad)) of $(length(locs)) localizations are failed " *
+        "fits; the first is index $i (x=$(l.x), y=$(l.y), σ_x=$(l.σ_x), σ_y=$(l.σ_y), " *
+        "σ_xy=$(get_cov_xy(l))). Positions must be finite, σ finite and positive, and " *
+        "|σ_xy| < σ_x·σ_y. Remove them before grouping, e.g. with a filter on σ."))
+end
+
+function _valid_fit(l, zero_sigma::Bool)
+    σok(σ) = isfinite(σ) && (σ > 0 || (zero_sigma && σ == 0))
+    c = get_cov_xy(l)
+    ok = isfinite(l.x) && isfinite(l.y) && σok(l.σ_x) && σok(l.σ_y) &&
+         (abs(c) < l.σ_x * l.σ_y || (zero_sigma && c == 0))
+    ok && hasproperty(l, :z) || return ok
+    return isfinite(l.z) && σok(l.σ_z)
+end
+
 # Internal: the one refusal message for a 3D localization type reaching a 2D path
 # (`_require_2d` at the entry points, the generic 2D `_loc_precision` underneath).
 @noinline function _throw_3d(T::Type, caller::AbstractString = "BaGoL's 2D sampler")
@@ -56,7 +84,8 @@ end
         "which carries a z coordinate. BaGoL would group on x and y alone and drop z, " *
         "merging molecules that differ only in depth. Convert to a 2D type " *
         "(e.g. SMLMData.Emitter2DFit) if dropping z is intended; the chain itself " *
-        "(run_collapsed_chain) runs 3D fits given as SMLMData.Emitter3DFit."))
+        "(run_collapsed_chain with spatial_model=:flat or :ipp) runs 3D fits given as " *
+        "SMLMData.Emitter3DFit."))
 end
 
 """
@@ -138,3 +167,8 @@ function precision_weighted_distance(
     σ_sum = mean_sigma(loc_i) + mean_sigma(loc_j)
     return d / σ_sum
 end
+
+# Squared lateral distance in units of the variance of the difference of the two positions:
+# chi-squared with 2 degrees of freedom for two localizations of one emitter.
+@inline _pair_distance²(a::SMLMData.AbstractEmitter, b::SMLMData.AbstractEmitter) =
+    (a.x - b.x)^2 / (a.σ_x^2 + b.σ_x^2) + (a.y - b.y)^2 / (a.σ_y^2 + b.σ_y^2)

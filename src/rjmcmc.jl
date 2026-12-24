@@ -3,6 +3,13 @@
 # One assignment sample is kept for the emitter list every _MAPN_THIN recorded iterations.
 const _MAPN_THIN = 5
 
+# Pieces cut from a larger partition should hold this many times `_locs_per_spot`, which reads
+# 1.2 (single emitters) to 1.7 (hexamers with 3σ sides) times the localizations per emitter. In
+# dense simulated fields the count was within 2% at 12 emitters per piece and up to 14% high
+# at 5, where a large share of the emitters lies on a cut.
+const _MIN_SPOTS_PER_PIECE = 6
+const _ADVISED_SPOTS_PER_PIECE = 8
+
 """
     _with_rng(f, rng::Xoshiro)
 
@@ -112,13 +119,32 @@ function _maybe_apply_se_adjust(locs, metadata, se_adjust, force_se_adjust::Bool
     return inflated, tau_applied, msg
 end
 
-# A censored finder result is a lower bound, unsuitable for automatic application.
+# The τ (μm) that se_adjust=:auto applies, or an error when the finder's own checks say the
+# result is not the estimate the method promises: censored at the cap (a lower bound), or a
+# start that was not above the root (the method's premise). In the second case close
+# structures merged into one group look like extra localization error, and the search climbs
+# to a self-consistent but false τ. No E-step with a pair to compare: nothing to estimate.
 function _auto_se_adjust_from_finder(finder)
     finder.censored && throw(ErrorException(
         "se_adjust=:auto finder found no self-consistent tau at or below " *
         "tau_max_um=$(finder.tau_max_um) μm (censored at the cap). " *
         "This signals over-merging or a model mismatch. " *
         "Pass a numeric se_adjust (μm), or estimate tau on a subset with estimate_se_adjust."))
+    if isempty(finder.path_um)
+        @warn "se_adjust=:auto: no group holds two localizations, so tau cannot be estimated; no correction is applied."
+        return 0.0
+    end
+    if !finder.start_overmerged
+        g0 = round(1000 * finder.path_um[1][1]; digits = 2)
+        τ = round(1000 * finder.tau_hat_um; digits = 2)
+        throw(ErrorException(
+            "se_adjust=:auto refused its own estimate of $τ nm: the search started at $g0 nm, " *
+            "which was not above the self-consistent tau, so the result cannot be told from " *
+            "molecules closer than the localization error being merged. A larger start does not " *
+            "settle it: merged close molecules give the same false value from above. Measure " *
+            "the extra error on isolated molecules (well apart, one spot each) and pass it as a " *
+            "numeric se_adjust (μm), or 0.0 for none."))
+    end
     finder.tau_hat_um
 end
 
@@ -159,7 +185,11 @@ n_j ~ NegBin(shape, shape/(shape + μ)) localizations per emitter (mean μ), whe
 # Partitioning Arguments
 - `partition_sigma=3.0`: DBSCAN threshold in sigma units (Inf = no partitioning)
 - `min_partition_size=0`: Minimum locs per partition (smaller clusters dropped as noise)
-- `max_partition_size=1000`: Split partitions larger than this
+- `max_partition_size=1000`: Cut partitions larger than this many localizations into pieces.
+  Raise it when emitters have many localizations, to about 12 times the localizations per
+  emitter (2500 at 200): an emitter on a cut is seen in two pieces, and pieces of a few
+  emitters gave counts up to 14% high in dense simulated fields. `run_bagol` warns when it
+  cuts pieces that small. A partition no wider than about one emitter is never cut.
 - `bridge_ratio=0.0`: Optional DBSCAN bridge refinement strength
 - `min_split_size=3`: Minimum core component size for bridge refinement
 - `skip_partition_size=typemax(Int)`: Skip partitions larger than this
@@ -182,8 +212,10 @@ n_j ~ NegBin(shape, shape/(shape + μ)) localizations per emitter (mean μ), whe
   The finder assumes a start above the root: its default 8 nm suits τ below 8 nm.
   For larger τ (e.g. 16 nm), call `estimate_se_adjust` with `g_start_um=0.03` and pass
   its estimate numerically.
-  A first E-step with `m(g_start) ≥ g_start` warns and adds "; start below the root"
-  to the progress note.
+  When the first E-step has `m(g_start) ≥ g_start`, the start was not above the root and
+  the run stops with an `ErrorException`: merged close molecules and a larger τ look the
+  same there. So `:auto` only ever applies a τ below its 8 nm start; measure a larger one on
+  isolated molecules and pass it as a number. When no group holds two localizations, no correction is applied (a warning).
 - `force_se_adjust=false`: Override the already-corrected guard (intentional double-count).
 
 # MCMC Arguments
@@ -203,9 +235,9 @@ n_j ~ NegBin(shape, shape/(shape + μ)) localizations per emitter (mean μ), whe
   localizations) in both its spatial area and its Poisson K prior, so they cancel at
   fixed ρ, and ρ ~ Gamma(a + ΣK_i, 1/(b + ΣA_i)) over all active clusters: the emitter
   density.
-  The default prior Gamma(2, 1) acts as 1 μm² of pseudo-area: negligible on whole cells,
-  material on fields below a few μm² (set `ρ_prior_rate` there). The single-chain
-  `run_collapsed_chain` update is unchanged.
+  The default prior on ρ is Gamma(2, b) with b = 300 σ² (the median σ_x·σ_y of the
+  localizations, 0.03 μm² at σ = 10 nm): negligible on fields of many emitters, and large
+  enough that one emitter alone is not read as a tiny, dense field.
   For fully fixed hyperparameters, set both `learn_distribution=false` and
   `learn_rho=false`.
 - `rho=nothing`: Initial ρ in emitters per unit area. If provided with
@@ -248,7 +280,8 @@ n_j ~ NegBin(shape, shape/(shape + μ)) localizations per emitter (mean μ), whe
 # Hyperpriors (bare keyword entry point; not BaGoLConfig fields)
 - `μ_prior_shape=2.0`, `μ_prior_scale=5.0`: Gamma prior for mean count μ
 - `shape_prior_shape=2.0`, `shape_prior_scale=1.0`: Gamma prior for count shape
-- `ρ_prior_shape=2.0`, `ρ_prior_rate=1.0`: Gamma shape/rate prior for density ρ
+- `ρ_prior_shape=2.0`, `ρ_prior_rate=nothing`: Gamma shape/rate prior for density ρ; the
+  rate is an area in μm², and `nothing` sets it to 300 times the median σ_x·σ_y
 
 # Archive
 - `archive_path=nothing`: Enable mmap chain archive for post-hoc analysis
@@ -260,7 +293,9 @@ n_j ~ NegBin(shape, shape/(shape + μ)) localizations per emitter (mean μ), whe
   acceptance_rates, final parameters; `partition_ids[i]` is the partition in which
   localization i is core (a neighbor's overlap copy does not relabel it)
 
-Input must be 2D: localizations that carry a z coordinate are refused (ArgumentError).
+Input must be 2D: localizations that carry a z coordinate are refused (ArgumentError). So are
+failed fits: a position that is not finite, a σ that is not finite and positive, or a σ_xy
+that makes the covariance invalid. The message gives their count and the first index.
 
 Reproducible: `Random.seed!(s)` before the call fixes the result whatever the number of
 threads, since each partition chain draws from its own stream, seeded from one draw of the
@@ -320,7 +355,7 @@ function run_bagol(
     shape_prior_shape::Float64 = 2.0,
     shape_prior_scale::Float64 = 1.0,
     ρ_prior_shape::Float64 = 2.0,
-    ρ_prior_rate::Float64 = 1.0,
+    ρ_prior_rate::Union{Nothing, Float64} = nothing,
 )
     return _run_bagol_collapsed(smld;
         partition_sigma, min_partition_size, max_partition_size, skip_partition_size,
@@ -452,7 +487,7 @@ function _run_bagol_collapsed(
     shape_prior_shape::Float64 = 2.0,
     shape_prior_scale::Float64 = 1.0,
     ρ_prior_shape::Float64 = 2.0,
-    ρ_prior_rate::Float64 = 1.0,
+    ρ_prior_rate::Union{Nothing, Float64} = nothing,
     # Internal (τ-finder use): if a Ref is passed, the global per-loc Dahl-consensus
     # assignment is written to it (0 = unassigned / overlap-dup / skipped). Not public API.
     _dahl_out::Union{Nothing, Base.RefValue{Vector{Int}}} = nothing,
@@ -483,6 +518,7 @@ function _run_bagol_collapsed(
     locs = smld.emitters
     camera = smld.camera
     _require_2d(locs, "run_bagol")
+    _require_valid_fits(locs, "run_bagol"; zero_sigma=true)
 
     # Progress logging: write directly to file (bypasses stdout buffering)
     _t_start = time()
@@ -531,12 +567,14 @@ function _run_bagol_collapsed(
             se_adjust = _auto_se_adjust_from_finder(_fres)
             keep_se_finder && (_se_finder = _fres)
             _finder_status = !_fres.converged ? "; not converged" : ""
-            !_fres.start_overmerged && (_finder_status *= "; start below the root")
             _log_progress("  finder τ̂ = $(round(1000 * se_adjust, digits=2)) nm$(_finder_status); applying")
         end
     end
     locs, _se_tau, _se_msg = _maybe_apply_se_adjust(locs, _se_md, se_adjust, force_se_adjust)
     _se_tau !== nothing && _log_progress(_se_msg)
+    _require_valid_fits(locs, "run_bagol")       # σ = 0 passes only if se_adjust made it positive
+
+    ρ_rate = isempty(locs) ? 1.0 : _rho_prior_rate(ρ_prior_rate, locs)
 
     # Unpadded analyzed box, shared by field exposures and the pilot map.
     _field_box = field_box(locs)
@@ -559,11 +597,23 @@ function _run_bagol_collapsed(
     if isempty(partitions)
         @warn "No valid partitions"
         _initial_ρ = _initial_rho(rho, false, length(locs),
-            something(μ, μ_prior_shape * μ_prior_scale), 0.0, ρ_prior_shape, ρ_prior_rate)
+            something(μ, μ_prior_shape * μ_prior_scale), 0.0, ρ_prior_shape, ρ_rate)
         empty_smld = SMLMData.BasicSMLD(SMLMData.Emitter2DFit{Float64}[], camera, 1, 1)
         empty_diag = BaGoLDiagnostics(0, Int[], Dict{Symbol,Float64}(), 0.0, shape, _initial_ρ, 0, Int[], Int[], Int[], nothing, _se_tau,
-            (; iters=Int[], K=Int[], mu=Float64[], shape=Float64[], rho=Float64[], burn_in=0), _se_finder, nothing)
+            (; iters=Int[], K=Int[], mu=Float64[], shape=Float64[], rho=Float64[], burn_in=0), _se_finder, nothing, Float64[])
         return empty_smld, empty_diag
+    end
+
+    pieces = filter(p -> p.parent_id > 0, partitions)
+    if !isempty(pieces) && _dahl_out === nothing
+        per_spot = _locs_per_spot(pieces)
+        if max_partition_size < _MIN_SPOTS_PER_PIECE * per_spot
+            @warn "run_bagol cut dense regions into pieces of at most $max_partition_size " *
+                  "localizations, and an emitter there has up to about " *
+                  "$(round(Int, per_spot)). Emitters on the cuts can be counted twice: " *
+                  "consider max_partition_size = " *
+                  "$(ceil(Int, _ADVISED_SPOTS_PER_PIECE * per_spot / 500) * 500)."
+        end
     end
 
     n_overlap_locs = sum(count(p.is_overlap) for p in partitions)
@@ -616,7 +666,7 @@ function _run_bagol_collapsed(
     # Hyperprior config
     config_nt = (μ_prior_shape=μ_prior_shape, μ_prior_scale=μ_prior_scale,
                  shape_prior_shape=shape_prior_shape, shape_prior_scale=shape_prior_scale,
-                 ρ_prior_shape=ρ_prior_shape, ρ_prior_rate=ρ_prior_rate,
+                 ρ_prior_shape=ρ_prior_shape, ρ_prior_rate=ρ_rate,
                  allocation_model=allocation_model, gamma=gamma)
 
     # Initialize collapsed states and accumulators per partition
@@ -757,7 +807,7 @@ function _run_bagol_collapsed(
     use_data_start = _uses_poisson_k_prior(states[1]) &&
                      _data_scaled_rho_start(states[1].spatial)
     ρ = _initial_rho(rho, use_data_start, sum(length(p.locs) for p in partitions),
-                     μ, sum(partition_areas), ρ_prior_shape, ρ_prior_rate)
+                     μ, sum(partition_areas), ρ_prior_shape, ρ_rate)
 
     # Log cluster-level overlap stats (now that states exist)
     if n_overlap_locs > 0
@@ -797,6 +847,7 @@ function _run_bagol_collapsed(
     # posterior_k: field_k_counts[k+1] = recorded iterations whose field total K (summed over
     # partitions, each cluster weighted by its core fraction) rounds to k
     field_k_counts = Int[]
+    field_k_trace = Float64[]          # the unrounded total at each recorded iteration
     # Adaptive MH proposal scales for the hyperparameters (tuned during burn-in, then frozen)
     mu_scale = 0.3; shape_scale = 0.3
 
@@ -817,8 +868,8 @@ function _run_bagol_collapsed(
                 partition_times_ns[i] += time_ns() - t0
             end
         end
-        _record_field_k!(field_k_counts, count_bufs, (outer - 1) * sync_interval + 1,
-                         outer * sync_interval, burn_in)
+        _record_field_k!(field_k_counts, field_k_trace, count_bufs,
+                         (outer - 1) * sync_interval + 1, outer * sync_interval, burn_in)
 
         # Write archive samples if past burn-in
         if archive !== nothing && (outer * sync_interval) > burn_in
@@ -854,9 +905,10 @@ function _run_bagol_collapsed(
         total_K = _field_k(states, partitions, count_bufs)
         shape_str = _learn_shape ? ", shape=$(round(current_shape, digits=2))" : ""
         iter_done = outer * sync_interval
-        _log_progress("Sync $outer/$n_outer (iter $iter_done): K=$total_K, μ=$(round(μ, digits=2))$shape_str, ρ=$(round(ρ, digits=4))")
+        _log_progress("Sync $outer/$n_outer (iter $iter_done): K=$total_K, μ=$(round(μ, digits=2))$shape_str" *
+                      (_uses_poisson_k_prior(states[1]) ? ", ρ=$(round(ρ, digits=4))" : ""))
         push!(trace_iters, iter_done); push!(trace_K, total_K); push!(trace_mu, μ)
-        push!(trace_shape, current_shape); push!(trace_rho, ρ)
+        push!(trace_shape, current_shape); push!(trace_rho, _reported_rho(states[1], ρ))
     end
 
     # Run remaining iterations
@@ -876,14 +928,14 @@ function _run_bagol_collapsed(
                 end
             end
         end
-        _record_field_k!(field_k_counts, count_bufs, n_outer * sync_interval + 1,
-                         n_iterations, burn_in)
+        _record_field_k!(field_k_counts, field_k_trace, count_bufs,
+                         n_outer * sync_interval + 1, n_iterations, burn_in)
     end
 
     # Final trace point at n_iterations (after the remaining partial-sync iterations)
     if remaining > 0
         push!(trace_iters, n_iterations); push!(trace_K, _field_k(states, partitions, count_bufs))
-        push!(trace_mu, μ); push!(trace_shape, current_shape); push!(trace_rho, ρ)
+        push!(trace_mu, μ); push!(trace_shape, current_shape); push!(trace_rho, _reported_rho(states[1], ρ))
     end
 
     _log_progress("MCMC complete. Extracting MAP-N emitters ($n_partitions partitions, threaded)...")
@@ -1139,10 +1191,10 @@ function _run_bagol_collapsed(
     # Build diagnostics
     diagnostics = BaGoLDiagnostics(
         length(merged_emitters), posterior_k, acceptance_rates,
-        μ, current_shape, ρ, n_partitions, cluster_sizes, partition_k,
+        μ, current_shape, _reported_rho(states[1], ρ), n_partitions, cluster_sizes, partition_k,
         loc_partition_ids, post_img, _se_tau,
         (; iters=trace_iters, K=trace_K, mu=trace_mu, shape=trace_shape, rho=trace_rho, burn_in=burn_in),
-        _se_finder, _motion_diag
+        _se_finder, _motion_diag, field_k_trace
     )
     result_smld = SMLMData.BasicSMLD(merged_emitters, camera, 1, 1)
 

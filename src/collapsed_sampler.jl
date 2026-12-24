@@ -123,6 +123,8 @@ Run the collapsed Gibbs sampler on a set of localizations.
 - `learn_rho=true`: Learn Poisson-K emitter density ρ independently of μ/shape.
   (Single chain: ρ ~ Gamma(a + K, 1/(b + A)) with A the chain's own spatial area;
   `run_bagol`'s partitioned update uses the analyzed field area instead.)
+  The prior is Gamma(`ρ_prior_shape`, `ρ_prior_rate`), the rate an area in μm²; `nothing`
+  sets it to 300 times the median σ_x·σ_y of the localizations.
   For fully fixed hyperparameters, set both `learn_distribution=false` and
   `learn_rho=false`.
 - `rho=nothing`: Initial ρ in emitters per unit area. If provided with
@@ -133,7 +135,7 @@ Run the collapsed Gibbs sampler on a set of localizations.
 - `spatial_model=:locmix`: `:ipp` (inhomogeneous Poisson process: a fixed pilot intensity
   map g, bandwidth `intensity_bandwidth`, times the global density ρ; partition-invariant),
   `:flat` (uniform) or `:locmix` (the default; localization mixture, depends on the
-  partitioning).
+  partitioning; 2D only, 3D localizations need `:flat` or `:ipp`).
   The chain's exposure is the padded, floored `UniformSpatialPrior` area (as `:flat`), the
   map is built from `locs` and normalized over that box, so at g ≡ 1 `:ipp` equals `:flat`.
 - `intensity_bandwidth=0.2`: Pilot-intensity kernel bandwidth h (μm) for `:ipp`.
@@ -147,7 +149,7 @@ Run the collapsed Gibbs sampler on a set of localizations.
 - `callback_interval=1`: How often to call callback (at least 1 when a callback is given)
 # Move distribution
 - 50%: Allocation Gibbs sweep (full sweep per iteration)
-- 25%: Split/merge (K ± 1, restricted Gibbs scan)
+- 25%: Split/merge (K ± 1, restricted Gibbs scan; one attempt per $(_EMITTERS_PER_SM_ATTEMPT) expected emitters)
 - 25%: Birth/death (K ± 1, singleton detach/absorb)
 - `n_restricted_scans=5`: Jain-Neal restricted Gibbs scans per split/merge.
   0 = sequential allocation only (Round 3 behavior).
@@ -170,7 +172,7 @@ function run_collapsed_chain(
     shape_prior_shape::Float64 = 2.0,
     shape_prior_scale::Float64 = 1.0,
     ρ_prior_shape::Float64 = 2.0,
-    ρ_prior_rate::Float64 = 1.0,
+    ρ_prior_rate::Union{Nothing, Float64} = nothing,
     hierarchical_interval::Int = 100,
     accumulators::Vector{<:AbstractAccumulator} = AbstractAccumulator[],
     verbose::Bool = false,
@@ -191,6 +193,8 @@ function run_collapsed_chain(
     if N == 0
         error("No localizations provided")
     end
+    _require_valid_fits(locs, "run_collapsed_chain")
+    ρ_rate = _rho_prior_rate(ρ_prior_rate, locs)
 
     allocation_model in (:dm, :decoupled, :categorical) ||
         throw(ArgumentError("allocation_model must be :dm, :decoupled, or :categorical (got :$allocation_model)"))
@@ -229,6 +233,11 @@ function run_collapsed_chain(
                             "(got :$spatial_model)"))
     motion in (:none, :linear) ||
         throw(ArgumentError("motion must be :none or :linear (got :$motion)"))
+    # The mixture prior's grid is a map of x and y; a third axis would go uncharged.
+    if spatial_model === :locmix && motion === :none && any(l -> hasproperty(l, :z), locs)
+        throw(ArgumentError("spatial_model=:locmix (the default) has a prior over x and y " *
+            "only, so 3D localizations are over-split. Pass spatial_model=:flat or :ipp."))
+    end
     motion === :linear && verbose &&
         println("motion=:linear uses the motion model's own spatial prior " *
         "(flat position + velocity); spatial_model=:$spatial_model is not applied")
@@ -287,7 +296,7 @@ function run_collapsed_chain(
     current_shape = shape
     A = spatial_area(state.spatial)
     use_data_start = use_poisson_k_prior && _data_scaled_rho_start(state.spatial)
-    ρ = _initial_rho(rho, use_data_start, N, μ, A, ρ_prior_shape, ρ_prior_rate)
+    ρ = _initial_rho(rho, use_data_start, N, μ, A, ρ_prior_shape, ρ_rate)
 
     acceptance = Dict{Symbol, Tuple{Int, Int}}(
         :gibbs_sweep => (0, 0),
@@ -303,7 +312,7 @@ function run_collapsed_chain(
         shape_prior_shape = shape_prior_shape,
         shape_prior_scale = shape_prior_scale,
         ρ_prior_shape = ρ_prior_shape,
-        ρ_prior_rate = ρ_prior_rate,
+        ρ_prior_rate = ρ_rate,
         allocation_model = allocation_model,
         gamma = gamma,
     )
@@ -318,10 +327,12 @@ function run_collapsed_chain(
             acceptance[:gibbs_sweep] = (prev[1] + 1, prev[2] + 1)
         elseif r < 0.75
             # Split-merge
-            accepted, move_type = propose_split_merge!(state, locs, μ, current_shape, ρ;
-                                                        n_restricted_scans=n_restricted_scans)
-            prev = acceptance[move_type]
-            acceptance[move_type] = (prev[1] + (accepted ? 1 : 0), prev[2] + 1)
+            for _sm in 1:_n_split_merge(N, μ)
+                accepted, move_type = propose_split_merge!(state, locs, μ, current_shape, ρ;
+                                                            n_restricted_scans=n_restricted_scans)
+                prev = acceptance[move_type]
+                acceptance[move_type] = (prev[1] + (accepted ? 1 : 0), prev[2] + 1)
+            end
         else
             # Birth-death (multiple substeps for K-mixing throughput)
             for _bd in 1:n_bd_substeps
@@ -412,11 +423,13 @@ function run_collapsed_iterations!(
                 acceptance[:gibbs_sweep] = (prev[1] + 1, prev[2] + 1)
             end
         elseif r < 0.75
-            accepted, move_type = propose_split_merge!(state, locs, μ, shape, ρ;
-                                                        n_restricted_scans=n_restricted_scans)
-            if acceptance !== nothing
-                prev = acceptance[move_type]
-                acceptance[move_type] = (prev[1] + (accepted ? 1 : 0), prev[2] + 1)
+            for _sm in 1:_n_split_merge(length(locs), μ)
+                accepted, move_type = propose_split_merge!(state, locs, μ, shape, ρ;
+                                                            n_restricted_scans=n_restricted_scans)
+                if acceptance !== nothing
+                    prev = acceptance[move_type]
+                    acceptance[move_type] = (prev[1] + (accepted ? 1 : 0), prev[2] + 1)
+                end
             end
         else
             for _bd in 1:n_bd_substeps

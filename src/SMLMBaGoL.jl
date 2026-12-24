@@ -89,7 +89,7 @@ export DetailedBalanceResult, check_detailed_balance
 
 # Export diagnostics — mixing
 export ChainDiagnosticAccumulator
-export effective_sample_size, autocorrelation, split_gelman_rubin
+export effective_sample_size, autocorrelation, split_gelman_rubin, count_rhat
 export indicator_ess, run_mixing_test
 
 # Include source files

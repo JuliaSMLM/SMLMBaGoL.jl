@@ -128,6 +128,8 @@ Alongside the grouped `BasicSMLD`, `run_bagol` returns a [`BaGoLDiagnostics`](@r
   default 1 nm pixel, 0.2 GB at 5 nm
 - `se_adjust` — the applied uncertainty correction `(τx, τy)` in μm, or `nothing`
 - `convergence_trace` — per-sync `K`/μ/shape trace for burn-in assessment
+- `count_trace` — the field's emitter count at every recorded iteration (`posterior_k` is its
+  histogram); [`count_rhat`](@ref) compares it between runs
 
 ### Is the run sane?
 
@@ -141,6 +143,11 @@ A quick checklist on the returned `diagnostics`:
   chain is actually exploring `K`. All-zero `K`-move acceptance means it is stuck at one `K`.
 - **`convergence_trace`** — the `K` / μ / shape traces should settle before `burn_in`; if they
   are still trending at the end, raise `n_iterations` and `burn_in`.
+- **[`count_rhat`](@ref)** — for a count you will report, run twice with different seeds and
+  compare: `count_rhat(d1, d2)` returns `rhat`, the average count of each run and their
+  relative `difference`. An `rhat` above 1.2 means the two disagree by more than their own
+  fluctuations. If the difference matters to you, double `n_iterations` and `burn_in` and run
+  both again.
 - **`final_μ`, `final_shape`** — the learned blink statistics. A surprisingly large `final_μ`
   usually signals under-splitting (too few emitters, each absorbing too many localizations).
 - **`se_adjust`** — when you used `:auto`, this is the `τ` that was applied; a large value
@@ -161,12 +168,15 @@ diagnostics.se_adjust                                         # the (τx, τy) t
 
 The method requires `g_start_um` above the root. The unchanged 8 nm default suits
 τ below 8 nm. For larger τ, such as
-16 nm, call `estimate_se_adjust(smld; g_start_um=0.03)` and pass the
+16 nm, call `estimate_se_adjust(smld; g_start_um=0.03)` on isolated molecules and pass the
 estimate as a numeric `se_adjust`. Starting below the root can find a spurious,
 too-small τ through under-merged groupings. The finder reports `start_overmerged`
 from `m(g_start) < g_start` at the first E-step (false if there is no evaluation).
-When `m(g_start) ≥ g_start`, it warns with both values in nm, and `:auto` adds
-"; start below the root" to its progress note.
+When `m(g_start) ≥ g_start`, it warns with both values in nm, and `:auto` stops with an
+error that gives the refused estimate: from such a start, close molecules merged into one
+group cannot be told from a larger τ, and a larger start gives the merged molecules the same
+false value. So `:auto` only ever applies a τ below 8 nm. Measure a larger one on isolated
+molecules (well apart, one spot each) and pass it as a numeric `se_adjust`.
 
 The automatic estimator is **isotropic** — it finds a single scalar `τ`, then reports and
 applies it as `(τx, τy)` with `τx = τy`. Its initial M-step grid is 0–14 nm and extends
@@ -214,6 +224,16 @@ result_smld, diagnostics = run_bagol(smld;
     overlap            = :auto,  # boundary overlap for cross-partition context
     sync_interval      = 100)    # iterations between global μ/shape updates
 ```
+
+With many localizations per emitter, raise `max_partition_size` to about 12 times that number
+(2500 at 200 localizations per emitter). Dense regions are cut into pieces of at most this many
+localizations, and an emitter on a cut is seen in two pieces; in dense simulated fields, pieces of
+about five emitters gave counts 9 to 14% high, and pieces of twelve were within 2%. `run_bagol`
+warns when it cuts pieces that small.
+
+A region no wider than about one emitter is never cut, however many localizations it has. Its
+memory grows with the square of that number, so take fixed markers out of the data first, or set
+`skip_partition_size` to leave out regions of at least that many localizations.
 
 ## Advanced: direct chain access
 
