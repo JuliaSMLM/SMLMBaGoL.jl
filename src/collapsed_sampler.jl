@@ -313,13 +313,15 @@ function run_collapsed_chain(
             end
         end
 
-        # Hierarchical updates
+        # Hierarchical updates: one step of the pooled walks, with a fixed step size of 0.3
         if iter % hierarchical_interval == 0
             if _learn_mu
-                μ = _update_mu_collapsed(state, μ, current_shape, config_nt)
+                μ, _ = _update_mu_collapsed_global!([state], μ, current_shape, config_nt, 0.3;
+                                                    n_steps=1)
             end
             if _learn_shape
-                current_shape = _update_shape_collapsed(state, μ, current_shape, config_nt)
+                current_shape, _ = _update_shape_collapsed_global!([state], μ, current_shape,
+                                                                   config_nt, 0.3; n_steps=1)
             end
             # Conjugate ρ update only when rho learning is enabled and the
             # target actually uses the Poisson(ρA) K prior.

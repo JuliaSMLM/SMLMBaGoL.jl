@@ -54,4 +54,21 @@ end
     none = [falses(length(s.active)) for s in states]
     @test S._update_mu_collapsed_global!(states, 9.0, 2.0, config(:dm, nothing), 0.1; cluster_masks = none) == (9.0, 0.1)
     @test S._update_shape_collapsed_global!(states, 9.0, 2.0, config(:dm, nothing), 0.1; cluster_masks = none) == (2.0, 0.1)
+
+    # an active slot without localizations counts as a cluster of size 0
+    s = deepcopy(states[1]); s.clusters[findfirst(s.active)] = ClusterStats()
+    n = [Int(cs.n) for (j, cs) in enumerate(s.clusters) if s.active[j]]
+    @test 0 in n
+    @test S._sizes_loglik(S._cluster_sizes([s], nothing), 2.0, 9.0) ≈ sum(S.logpdf(NB(2.0, 9.0, 2.0), k) for k in n)
+end
+
+@testset "tasks of the extra-error search" begin
+    # each holds arrays the size of the pairs: at most 8, on any number of threads
+    @test S._n_grid_tasks(401, 10^6, 64) == 8
+    @test S._n_grid_tasks(401, 10^6, 4) == 4
+    @test S._n_grid_tasks(3, 10^6, 64) == 3
+    @test S._n_grid_tasks(401, 999, 64) == 1
+    started = Threads.Atomic{Int}(0)
+    S._over_grid((task, n_tasks) -> Threads.atomic_add!(started, 1), 401, 10^6)
+    @test started[] == min(8, Threads.nthreads())
 end

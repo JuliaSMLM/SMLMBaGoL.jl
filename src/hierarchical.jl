@@ -31,35 +31,6 @@ end
 # ============================================================================
 
 """
-    _get_collapsed_counts(state::CollapsedState) -> Vector{Int}
-
-Extract counts from active clusters in a collapsed state.
-"""
-function _get_collapsed_counts(state::CollapsedState)
-    counts = Int[]
-    for (j, cs) in enumerate(state.clusters)
-        state.active[j] || continue
-        push!(counts, Int(cs.n))
-    end
-    return counts
-end
-
-"""
-    _collapsed_count_loglik(state, dist) -> Float64
-
-Compute sum of logpdf(dist, n) over active cluster counts.
-Zero-allocation: iterates directly over clusters without collecting counts.
-"""
-function _collapsed_count_loglik(state::CollapsedState, dist::UnivariateDistribution)
-    ll = 0.0
-    @inbounds for (j, cs) in enumerate(state.clusters)
-        state.active[j] || continue
-        ll += logpdf(dist, Int(cs.n))
-    end
-    return ll
-end
-
-"""
     _collapsed_kn(state; cluster_mask=nothing) -> (K, N)
 
 Number of active (unmasked) clusters `K` and their total localization count `N`.
@@ -77,83 +48,6 @@ function _collapsed_kn(state::CollapsedState;
         K += 1; N += Int(cs.n)
     end
     return (K, N)
-end
-
-"""
-    _update_mu_collapsed(state, μ_current, shape, config) -> Float64
-
-MH update for μ using counts from the current collapsed state.
-Returns new μ value. Zero-allocation.
-"""
-function _update_mu_collapsed(state::CollapsedState, μ_current::Float64,
-                               shape::Float64, config::NamedTuple)
-    state.n_active == 0 && return μ_current
-
-    μ_proposed = μ_current * exp(randn() * 0.3)
-    (μ_proposed < 1.0 || μ_proposed > 500.0) && return μ_current
-
-    p_current = shape / (shape + μ_current)
-    p_proposed = shape / (shape + μ_proposed)
-    dist_current = NegativeBinomial(shape, p_current)
-    dist_proposed = NegativeBinomial(shape, p_proposed)
-
-    log_lik_current = _collapsed_count_loglik(state, dist_current)
-    log_lik_proposed = _collapsed_count_loglik(state, dist_proposed)
-
-    prior_dist = Gamma(config.μ_prior_shape, config.μ_prior_scale)
-    log_prior_current = logpdf(prior_dist, μ_current)
-    log_prior_proposed = logpdf(prior_dist, μ_proposed)
-
-    log_proposal_ratio = log(μ_proposed) - log(μ_current)
-
-    log_accept = (log_lik_proposed - log_lik_current) +
-                 (log_prior_proposed - log_prior_current) +
-                 log_proposal_ratio
-
-    return log(rand()) < log_accept ? μ_proposed : μ_current
-end
-
-"""
-    _update_shape_collapsed(state, μ, shape_current, config) -> Float64
-
-MH update for shape using counts from the current collapsed state.
-Returns new shape value. Zero-allocation.
-"""
-function _update_shape_collapsed(state::CollapsedState, μ::Float64,
-                                  shape_current::Float64, config::NamedTuple)
-    state.n_active == 0 && return shape_current
-
-    shape_proposed = shape_current * exp(randn() * 0.3)
-    (shape_proposed < 0.5 || shape_proposed > 50.0) && return shape_current
-
-    # `shape` enters the DM partition prior only when γ is tied to shape (default
-    # :dm with gamma=nothing). Then the per-cluster NB product equals P_count·
-    # P_DM(γ=shape) up to a shape-constant, so it is the correct shape likelihood.
-    # Otherwise (fixed γ, or :decoupled/:categorical) shape enters ONLY via the
-    # total-count model P(N|K)=NB(N; K·shape, p); using the per-cluster product
-    # there would double-count a spurious P_DM(γ=shape) factor.
-    if config.allocation_model === :dm && config.gamma === nothing
-        p_current = shape_current / (shape_current + μ)
-        p_proposed = shape_proposed / (shape_proposed + μ)
-        log_lik_current = _collapsed_count_loglik(state, NegativeBinomial(shape_current, p_current))
-        log_lik_proposed = _collapsed_count_loglik(state, NegativeBinomial(shape_proposed, p_proposed))
-    else
-        K, Ntot = _collapsed_kn(state)
-        log_lik_current = logpdf(NegativeBinomial(K * shape_current, shape_current / (shape_current + μ)), Ntot)
-        log_lik_proposed = logpdf(NegativeBinomial(K * shape_proposed, shape_proposed / (shape_proposed + μ)), Ntot)
-    end
-
-    prior_dist = Gamma(config.shape_prior_shape, config.shape_prior_scale)
-    log_prior_current = logpdf(prior_dist, shape_current)
-    log_prior_proposed = logpdf(prior_dist, shape_proposed)
-
-    log_proposal_ratio = log(shape_proposed) - log(shape_current)
-
-    log_accept = (log_lik_proposed - log_lik_current) +
-                 (log_prior_proposed - log_prior_current) +
-                 log_proposal_ratio
-
-    return log(rand()) < log_accept ? shape_proposed : shape_current
 end
 
 # ============================================================================
@@ -216,18 +110,18 @@ end
 """
     _add_cluster_sizes!(counts, state, mask) -> counts
 
-Add the state's active clusters to a histogram of cluster sizes, `counts[n]` = clusters of `n`
-localizations. `mask` (one flag per cluster slot, or `nothing`) leaves clusters out.
+Add the state's active clusters to a histogram of cluster sizes, `counts[n + 1]` = clusters of
+`n` localizations. `mask` (one flag per cluster slot, or `nothing`) leaves clusters out.
 """
 function _add_cluster_sizes!(counts::Vector{Int}, state::CollapsedState,
                              mask::Union{Nothing, BitVector})
     @inbounds for (j, cs) in enumerate(state.clusters)
         (state.active[j] && (mask === nothing || mask[j])) || continue
         n = Int(cs.n)
-        while length(counts) < n
+        while length(counts) <= n
             push!(counts, 0)
         end
-        counts[n] += 1
+        counts[n + 1] += 1
     end
     return counts
 end
@@ -252,8 +146,8 @@ end
 function _sizes_loglik(counts::Vector{Int}, shape::Float64, μ::Float64)
     dist = NegativeBinomial(shape, shape / (shape + μ))
     ll = 0.0
-    for (n, m) in enumerate(counts)
-        m > 0 && (ll += m * logpdf(dist, n))
+    for (i, m) in enumerate(counts)
+        m > 0 && (ll += m * logpdf(dist, i - 1))
     end
     return ll
 end
@@ -321,9 +215,11 @@ function _update_shape_collapsed_global!(states::AbstractVector{<:CollapsedState
     counts = _cluster_sizes(states, cluster_masks)
     isempty(counts) && return (shape_current, scale)
     prior_dist = Gamma(config.shape_prior_shape, config.shape_prior_scale)
-    # See _update_shape_collapsed: only when γ is tied to shape does the per-cluster
-    # NB product give the correct shape likelihood; otherwise shape enters solely
-    # through each partition's total-count model NB(N_i; K_i·shape, p).
+    # `shape` enters the DM partition prior only when γ is tied to it (default :dm with
+    # gamma = nothing). Then the per-cluster NB product equals P_count · P_DM(γ = shape) up to
+    # a shape-constant, so it is the correct shape likelihood. Otherwise (fixed γ, or
+    # :decoupled/:categorical) shape enters only through each partition's total-count model
+    # NB(N_i; K_i·shape, p), and the product would count a spurious P_DM(γ = shape) factor.
     if config.allocation_model === :dm && config.gamma === nothing
         return _hyper_walk(sh -> _sizes_loglik(counts, sh, μ), shape_current, 0.5, 50.0,
                            prior_dist, scale; n_steps, adapt)

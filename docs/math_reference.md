@@ -437,9 +437,12 @@ and the cluster is left out when the right side is below $\log w_{\text{ref}} - 
 
 **Why the target is unchanged.** At most 32767 clusters exist (labels are 16-bit), so those left out hold less than
 $32767\,e^{-50} = 6\times10^{-18}$ of the summed weight. That is below the rounding of the sum itself,
-$2^{-53} = 1.1\times10^{-16}$, so the draw is the draw over all clusters. The 50 is this requirement and not a tuned
-number: $53\log 2 + \log 32767 = 47.1$. When the reference explains the localization badly the bound moves out with
-it, up to weighing every cluster. Birth/death uses the same rule for the choice of a destination. Linear-motion and
+$2^{-53} = 1.1\times10^{-16}$, so the draw is the draw over all clusters to within that rounding. The 50 is this
+requirement and not a tuned number: $53\log 2 + \log 32767 = 47.1$. The bound is a statement about the exact weights.
+For a localization whose covariance is almost singular the computed weights are themselves dominated by rounding, with or
+without the rule: at uncertainties of 10 nm, above a correlation of about $1 - 10^{-5}$ for a position of 50 μm, and
+earlier for larger positions or smaller uncertainties. When the reference explains the localization badly the bound
+moves out with it, up to weighing every cluster. Birth/death uses the same rule for the choice of a destination. Linear-motion and
 multi-cue clusters have no such bound here and are always weighed.
 
 **Code:** `gibbs_allocation_sweep!`, `_near_clusters!` and `_position_bound` in `src/collapsed_moves.jl`.
@@ -498,8 +501,7 @@ $\Delta_{\text{count}}$ term of the K-moves). Using the per-cluster product ther
 inject a spurious $P_{\text{DM}}(\gamma{=}\alpha)$ factor (a shape-dependent bias,
 $\sim1.4$ nats measured). $\mu$ needs no such branch: it enters only the count model
 (the DM factor is $\mu$-independent). **Code:** the
-`allocation_model===:dm && gamma===nothing` branch in
-`_update_shape_collapsed`/`_update_shape_collapsed_global!`.
+`allocation_model===:dm && gamma===nothing` branch in `_update_shape_collapsed_global!`.
 
 **Hyperpriors:** $\mu \sim \text{Gamma}(2, 5)$, $\alpha \sim \text{Gamma}(2, 1)$.
 The bare `run_bagol` and `run_collapsed_chain` keywords `μ_prior_shape`, `μ_prior_scale`,
@@ -533,10 +535,9 @@ $\rho$ in the target, and the single-chain path (`run_collapsed_chain`) uses its
 area as the exposure. For `LocmixSpatial`,
 $\rho$ is not part of the target, and the diagnostics report `NaN` for it.
 
-**Code:** `_update_mu_collapsed_global!`, `_update_shape_collapsed_global!` (the
-$N$-step adaptive bursts the chain uses), `_update_rho_collapsed_global!`, and
-the single-step per-state `_update_mu_collapsed`/`_update_shape_collapsed` in
-`src/hierarchical.jl`.
+**Code:** `_update_mu_collapsed_global!`, `_update_shape_collapsed_global!` ($N$-step
+adaptive bursts in `run_bagol`, one step of fixed size in `run_collapsed_chain`) and
+`_update_rho_collapsed_global!` in `src/hierarchical.jl`.
 
 ---
 

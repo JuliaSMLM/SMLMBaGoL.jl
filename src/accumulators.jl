@@ -214,8 +214,7 @@ Internal: one partition's posterior image in `run_bagol`. Same grid and deposits
 auto-sized `PosteriorImage` (the partition's localizations, pixel edges on the full-field
 lattice at `origin`), but stored as `_TILE`×`_TILE` tiles allocated where a deposit lands.
 A dense image over each partition's bounding box can hold many times the area its deposits
-cover, since a few partitions sprawl across the field. Merged into a dense `PosteriorImage`, it adds the same pixel values in
-the same order as a dense partition image, so the merged image is unchanged.
+cover, since a few partitions sprawl across the field.
 
 Most emitters hold the same localizations from one iteration to the next, and then make the
 same deposit. It is made once, times the number of iterations, when the emitter's

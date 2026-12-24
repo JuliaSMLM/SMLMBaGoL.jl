@@ -78,8 +78,8 @@ MCMC state for the collapsed Gibbs sampler. Stores only assignments
 from ClusterStats sufficient statistics.
 
 Cluster slots are pre-allocated and reused via the `active` bitvector.
-The workspace buffers `_perm` and `_cache` are reused by the moves, so a sweep does not
-allocate.
+The workspace buffers `_perm` and `_cache` are reused by the moves: a sweep allocates only when
+`_cache` has to grow, for the first time or for more clusters than before.
 """
 mutable struct CollapsedState{S<:AbstractSpatialModel, A<:AbstractAllocationModel, CS<:AbstractClusterStats, LP<:AbstractLocPrecision}
     assignments::Vector{Int16}      # assignments[i] = cluster label for loc i
