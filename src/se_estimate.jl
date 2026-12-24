@@ -189,9 +189,14 @@ function _ks_rayleigh1_sorted!(z, buf)
     maximum(abs(i / n - (1 - exp(-z[i]^2 / 2))) for i in 1:n)
 end
 
-# f(task, n_tasks) on up to one task per thread, for work that is split over a grid of τ.
+# f(task, n_tasks) on several tasks, for work that is split over a grid of τ. Each task holds
+# arrays the size of the pairs, so their number has a fixed limit: the memory of the search
+# does not grow with the number of threads beyond it.
+const _MAX_GRID_TASKS = 8
+_n_grid_tasks(n_grid, n_pairs, n_threads) =
+    n_pairs < 1000 ? 1 : min(n_grid, n_threads, _MAX_GRID_TASKS)
 function _over_grid(f, n_grid, n_pairs)
-    n_tasks = n_pairs < 1000 ? 1 : min(n_grid, Threads.nthreads())
+    n_tasks = _n_grid_tasks(n_grid, n_pairs, Threads.nthreads())
     @sync for task in 1:n_tasks
         Threads.@spawn f(task, n_tasks)
     end
