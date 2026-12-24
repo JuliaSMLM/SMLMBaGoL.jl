@@ -209,6 +209,7 @@ ipp(locs) = IntensitySpatial(S.build_intensity_map(locs, S.UniformSpatialPrior(l
 
 const CASES = ((FLAT, flat(FLAT)), (SKEW, flat(SKEW)), (SKEW, ipp(SKEW)), (SKEW, LocmixSpatial(SKEW)),
                (DEEP, flat(DEEP)), (DEEP, ipp(DEEP)))
+struct OtherPrior <: S.AbstractSpatialModel end                  # one without a bound of its own
 const MOTION = S.motion_spatial(SKEW, 0.01, box_area(SKEW), 18.0, 36.0)
 
 @testset "the moves make the plain version's choices" begin
@@ -256,6 +257,8 @@ end
     end
     @test left_out > 0 && all_weighed > 0 && too_tight > 0
     @test 32767 * exp(-S._NEGLIGIBLE) < 2.0^-53
+    @test S._position_bound(S.ClusterStats(), FlatSpatial(0.0))[3:4] == (Inf, Inf)
+    @test S._position_bound(S.add_loc(S.ClusterStats(), FLAT[1]), OtherPrior())[4] == Inf
 end
 
 @testset "count term of a split" begin

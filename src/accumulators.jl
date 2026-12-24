@@ -219,10 +219,11 @@ the same order as a dense partition image, so the merged image is unchanged.
 
 Most emitters hold the same localizations from one iteration to the next, and then make the
 same deposit. It is made once, times the number of iterations, when the emitter's
-localizations change or the image is read (`_finish!`). `m` additions of one number and one
-addition of `m` times the number round differently, so the image equals one of a deposit in
-every iteration to about 1e-12 of its largest pixel, not to the last bit. `PosteriorImage`
-deposits at once, because its `image` can be read at any time.
+localizations change or the image is read (`_finish!`). The image then equals one of a deposit
+in every iteration to about 1e-12 of its largest pixel, not to the last bit: the sums round
+differently, and a cluster's statistics change in their last digits when a localization
+leaves and returns. `PosteriorImage` deposits at once, because its `image` can be read at any
+time.
 """
 mutable struct _TiledPosteriorImage <: AbstractAccumulator
     edges_x::Vector{Float64}

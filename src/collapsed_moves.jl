@@ -234,7 +234,11 @@ const _NEGLIGIBLE = 50.0
 """At least the largest eigenvalue of the x-y block of a covariance matrix."""
 @inline _xy_variance_bound(Σ::SMatrix) = max(Σ[1, 1], Σ[2, 2]) + abs(Σ[1, 2])
 
-"""At least the gain in log prior density at a posterior mean that starts from `(x, y)`."""
+"""
+At least the gain in log prior density at a posterior mean that starts from `(x, y)`. Infinite,
+so that no cluster is left out, for a spatial model that does not say.
+"""
+@inline _prior_headroom(::AbstractSpatialModel, x::Float64, y::Float64) = Inf
 @inline _prior_headroom(::FlatSpatial, x::Float64, y::Float64) = 0.0
 @inline _prior_headroom(sp::IntensitySpatial, x::Float64, y::Float64) =
     sp.map.log_max - log_intensity(sp.map, x, y)
