@@ -189,13 +189,28 @@ function _ks_rayleigh1_sorted!(z, buf)
     maximum(abs(i / n - (1 - exp(-z[i]^2 / 2))) for i in 1:n)
 end
 
-# KS over a grid of τ (nm). One call allocates one scaled-distance buffer and one sort
-# workspace, both the size of the index set, and reuses them for every grid point.
+# f(task, n_tasks) on up to one task per thread, for work that is split over a grid of τ.
+function _over_grid(f, n_grid, n_pairs)
+    n_tasks = n_pairs < 1000 ? 1 : min(n_grid, Threads.nthreads())
+    @sync for task in 1:n_tasks
+        Threads.@spawn f(task, n_tasks)
+    end
+end
+
+# KS over a grid of τ (nm), threaded over the grid. Each task allocates one scaled-distance
+# buffer and one sort workspace, both the size of the index set, and reuses them for every
+# grid point.
 function _ks_rayleigh1_curve(d, s2, grid_nm, idxs)
-    t2 = first(grid_nm)^2
-    z = [d[k] / sqrt(s2[k] + 2t2) for k in idxs]
-    buf = similar(z)
-    [_ks_rayleigh1(d, s2, τ, idxs, z, buf) for τ in grid_nm]
+    ks = Vector{Float64}(undef, length(grid_nm))
+    _over_grid(length(grid_nm), length(idxs)) do task, n_tasks
+        t2 = first(grid_nm)^2
+        z = [d[k] / sqrt(s2[k] + 2t2) for k in idxs]
+        buf = similar(z)
+        for i in task:n_tasks:length(grid_nm)
+            ks[i] = _ks_rayleigh1(d, s2, grid_nm[i], idxs, z, buf)
+        end
+    end
+    ks
 end
 
 # RIGHT-BIASED M-step rule (Codex's tie rule), applied to KS values over a grid: among
@@ -226,12 +241,15 @@ _ks_top_qualifies(ks, ks_noise) =
     isfinite(ks[end]) && ks[end] ≤ minimum(k for k in ks if isfinite(k)) + ks_noise
 
 # Extend only when the top qualifies, reusing all previously computed KS values.
-# Own the grid so independent bootstrap threads never mutate their shared input.
-function _mstep_rb_ext(d, s2, grid_nm, idxs; ks_noise = 0.01, cap_nm)
+# `ks_curve(points)` returns the KS values at the grid points it is given: first the whole
+# grid, then each extension.
+_mstep_rb_ext(d, s2, grid_nm, idxs; kwargs...) =
+    _mstep_rb_ext(points -> _ks_rayleigh1_curve(d, s2, points, idxs), grid_nm; kwargs...)
+function _mstep_rb_ext(ks_curve, grid_nm; ks_noise = 0.01, cap_nm)
     grid = collect(Float64, grid_nm)
     length(grid) ≥ 2 || throw(ArgumentError("the M-step grid must have at least two points"))
     cap_nm ≥ maximum(grid) || throw(ArgumentError("cap_nm must be at least the M-step grid top"))
-    ks = _ks_rayleigh1_curve(d, s2, grid, idxs)
+    ks = ks_curve(grid)
     while _ks_top_qualifies(ks, ks_noise) && grid[end] < cap_nm
         top = grid[end]
         step = top - grid[end - 1]
@@ -247,7 +265,7 @@ function _mstep_rb_ext(d, s2, grid_nm, idxs; ks_noise = 0.01, cap_nm)
             end
         end
         append!(grid, new_points)
-        append!(ks, _ks_rayleigh1_curve(d, s2, new_points, idxs))
+        append!(ks, ks_curve(new_points))
     end
     m = _mstep_rb_pick(ks, grid; ks_noise, interpolate = true)
     censored = grid[end] == cap_nm && _ks_top_qualifies(ks, ks_noise)
@@ -313,27 +331,84 @@ function _block_indices(pos, block_um, rng)
     _expand_block_indices(tiles, picks)
 end
 
-# Draw tile numbers serially to preserve the RNG stream; only active resamples
-# expand pair indices and allocate M-step scratch on the worker threads.
+# KS against Rayleigh(1) of every bootstrap resample at one assumed τ (nm). A resample is the
+# list of all pairs with each pair repeated `copies[b, tile[k]]` times, so one sort of the pairs
+# serves all resamples: walking down the sorted pairs, `rank[b]` is the number of entries of
+# resample b so far. The copies of a pair take the ranks rank+1 to rank+copies at one value of
+# z, and |i/n - F(z)| over a run of ranks i is largest at one of its ends. These are the values
+# `_ks_rayleigh1` gives on the expanded list, bit for bit.
+function _resampled_ks!(ks, rank, z, order, buf, d, s2, tau_nm, tile, copies, n)
+    t2 = tau_nm^2
+    @inbounds for k in eachindex(d)
+        z[k] = d[k] / sqrt(s2[k] + 2t2)
+    end
+    sortperm!(order, z; scratch = buf)
+    fill!(rank, 0.0)
+    fill!(ks, 0.0)
+    @inbounds for k in order
+        F = 1 - exp(-z[k]^2 / 2)
+        t = tile[k]
+        @simd for b in eachindex(ks)
+            m = copies[b, t]
+            at_first = abs((rank[b] + 1) / n[b] - F)
+            rank[b] += m
+            at_last = abs(rank[b] / n[b] - F)
+            ks[b] = ifelse(m > 0, max(ks[b], at_first, at_last), ks[b])
+        end
+    end
+end
+
+# The same over a grid: ks[b, i] for resample b at grid point i.
+function _resampled_ks_curves(d, s2, grid_nm, tile, copies, n)
+    ks = Matrix{Float64}(undef, length(n), length(grid_nm))
+    _over_grid(length(grid_nm), length(d)) do task, n_tasks
+        z = Vector{Float64}(undef, length(d))
+        order = Vector{Int}(undef, length(d))
+        buf = similar(order)
+        rank = zeros(length(n))
+        ks_i = zeros(length(n))
+        for i in task:n_tasks:length(grid_nm)
+            _resampled_ks!(ks_i, rank, z, order, buf, d, s2, grid_nm[i], tile, copies, n)
+            ks[:, i] .= ks_i
+        end
+    end
+    ks
+end
+
+# The M-step on `n_boot` spatial-block resamples of the pairs.
 # Returns the finite replicate estimates and the number of replicates censored at the cap.
+# Memory beside the pairs: three numbers per pair and task, `n_boot` numbers per tile and
+# `n_boot` per grid point.
 function _bootstrap_msteps(d, s2, pos, grid; n_boot, block_um, seed, ks_noise, cap_nm)
     n_boot == 0 && return (Float64[], 0)
     rng = MersenneTwister(seed)
     tiles = _block_tiles(pos, block_um)
-    picks = [[rand(rng, 1:length(tiles)) for _ in eachindex(tiles)] for _ in 1:n_boot]
-    boots_raw = Vector{Float64}(undef, n_boot)
-    ok = fill(false, n_boot)
-    boot_censored = fill(false, n_boot)            # byte arrays: independent thread writes
-    Threads.@threads for b in 1:n_boot
-        bi = _expand_block_indices(tiles, picks[b])
-        if !isempty(bi)
-            step = _mstep_rb_ext(d, s2, grid, bi; ks_noise, cap_nm)
-            boots_raw[b] = step.m
-            boot_censored[b] = step.censored
-            ok[b] = isfinite(step.m)
-        end
+    tile = zeros(Int, length(d))                   # tile number of each pair
+    for (t, pairs) in enumerate(tiles)
+        tile[pairs] .= t
     end
-    boots_raw[ok], count(boot_censored)
+    copies = zeros(n_boot, length(tiles))          # times resample b holds tile t
+    for b in 1:n_boot, _ in eachindex(tiles)
+        copies[b, rand(rng, 1:length(tiles))] += 1
+    end
+    n = copies * Float64[length(pairs) for pairs in tiles]          # pairs in each resample
+    boots = Float64[]
+    n_censored = 0
+    # Every resample starts from the same grid and extends it by the same rule, so the r-th
+    # request for a KS curve is at the same points for all: computed at the first request.
+    curves = Matrix{Float64}[]
+    for b in 1:n_boot
+        n[b] > 0 || continue
+        r = 0
+        step = _mstep_rb_ext(grid; ks_noise, cap_nm) do points
+            r += 1
+            r > length(curves) && push!(curves, _resampled_ks_curves(d, s2, points, tile, copies, n))
+            curves[r][b, :]
+        end
+        isfinite(step.m) && push!(boots, step.m)
+        n_censored += step.censored
+    end
+    boots, n_censored
 end
 
 # Build a precision-DBSCAN neighbor graph for reuse within its τ ceiling.
@@ -750,10 +825,8 @@ function estimate_se_adjust(smld::SMLMData.SMLD;
 
     # CI: reuse that grouping (so it is conditional on it: E-step variability is not in
     # it); bootstrap the right-biased M-step over spatial blocks (the independent unit).
-    # The resamples are independent and `_mstep_rb_ext` is pure (reads d/s2/grid,
-    # allocates its own scratch), so `_bootstrap_msteps` threads them after drawing
-    # every block pick SERIALLY: the exact MersenneTwister(seed) stream, so the CI is
-    # bit-identical to a serial loop.
+    # `_bootstrap_msteps` draws every block pick from one MersenneTwister(seed) stream and
+    # threads over the grid, so the CI does not depend on the number of threads.
     boots, n_boot_censored = _bootstrap_msteps(d, s2, pos, grid; n_boot, block_um, seed,
                                                ks_noise, cap_nm)
     lo, hi = isempty(boots) ? (NaN, NaN) : quantile(boots, [0.025, 0.975])
