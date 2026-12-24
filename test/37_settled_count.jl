@@ -100,16 +100,18 @@ end
 end
 
 @testset "small pieces of a dense region are named to the user" begin
-    # One chain of 12 emitters 4σ apart with 150 localizations each: 1800 localizations.
+    # One chain of 12 emitters 4σ apart with 200 localizations each: 2400 localizations. The
+    # warning starts at an estimate of 1000 / 6 = 167 localizations per emitter. Here it lies
+    # between 210 and 243 in 60 noise draws on Julia 1.10 and on 1.13, clear of that limit.
     Random.seed!(4)
     em = [SMLMData.Emitter2DFit{Float64}(1 + 0.04i, 1.0, 1000.0, 0.0, 0.0, 0.0, 0.0, 0.0;
-              frame = b, track_id = i) for i in 1:12 for b in 1:150]
-    truth = SMLMData.BasicSMLD(em, SMLMData.IdealCamera(1:32, 1:32, 0.1), 150, 1)
+              frame = b, track_id = i) for i in 1:12 for b in 1:200]
+    truth = SMLMData.BasicSMLD(em, SMLMData.IdealCamera(1:32, 1:32, 0.1), 200, 1)
     smld = SMLMSim.apply_noise(truth, 0.01 * sqrt(1000.0))
     pieces = SMLMBaGoL.partition_locs(smld.emitters)[1]
-    @test 150 ≤ SMLMBaGoL._locs_per_spot(pieces) ≤ 220
+    @test 200 ≤ SMLMBaGoL._locs_per_spot(pieces) ≤ 260
     kw = (; n_iterations = 100, burn_in = 50, verbose = false, posterior_pixel_size = 0.0)
-    warning = (:warn, r"pieces of at most 1000 localizations.*max_partition_size = (1500|2000)"s)
+    warning = (:warn, r"pieces of at most 1000 localizations.*max_partition_size = 2000"s)
     @test_logs warning match_mode = :any run_bagol(smld; kw...)
     @test_logs warning match_mode = :any run_bagol(smld; overlap = 0.0, kw...)
     @test_logs min_level = Base.CoreLogging.Warn run_bagol(smld; max_partition_size = 2000, kw...)
