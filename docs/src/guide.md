@@ -214,7 +214,7 @@ when you load `CairoMakie` and `SMLMRender`, respectively.
 
 `run_bagol` automatically partitions large datasets with precision-weighted DBSCAN
 clustering, runs the partitions in parallel with synchronized global hierarchical updates,
-and deduplicates boundary emitters via Hungarian matching. Run with threads enabled
+and merges emitters found on both sides of a cut. Run with threads enabled
 (`julia --threads=auto`) to use the parallelism.
 
 ```julia

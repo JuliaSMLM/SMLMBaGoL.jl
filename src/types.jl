@@ -16,7 +16,7 @@ struct BaGoLDiagnostics
     final_ρ::Float64            # emitter density (emitters per μm²); NaN when the target has none (:locmix)
     n_partitions::Int  # 1 for non-partitioned runs
     cluster_sizes::Vector{Int}  # active cluster sizes from final state (what Gamma was fit to)
-    partition_k::Vector{Int}    # emitters found per partition (from MAP-N extraction)
+    partition_k::Vector{Int}    # emitters returned per partition (sums to n_emitters)
     partition_ids::Vector{Int}  # partition in which each localization is core (0 = unassigned)
     # Σ over recorded iterations of each cluster's posterior density integrated over each pixel
     # (emitters per pixel; ÷ (n_iterations − burn_in) for the expected count per pixel)

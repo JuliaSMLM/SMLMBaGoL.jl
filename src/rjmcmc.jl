@@ -442,6 +442,14 @@ function _compute_cluster_overlap_masks(states, partitions)
     return masks
 end
 
+# Motion: put the position at the reference time and its covariance into `e`; returns the
+# emitter's velocity record (v̂ μm, per-axis velocity variance μm², number of localizations).
+function _set_motion!(e, μ̂, v̂, Σμ, Σv, n)
+    e.x = μ̂[1]; e.y = μ̂[2]
+    e.σ_x = sqrt(max(Σμ[1,1], 0.0)); e.σ_y = sqrt(max(Σμ[2,2], 0.0)); e.σ_xy = Σμ[1,2]
+    return (collect(Float64, v̂), [Float64(Σv[d,d]) for d in 1:length(v̂)], n)
+end
+
 # ============================================================================
 # Collapsed Gibbs sampler dispatch
 # ============================================================================
@@ -942,22 +950,31 @@ function _run_bagol_collapsed(
 
     # Extract emitters via MAP-N from stored assignment samples (threaded)
     sigmas = [mean_sigma(loc) for loc in locs]
-    # Scale margin with partition_sigma: partition gap ≈ partition_sigma*(σ_i+σ_j), so emitters
-    # can only be duplicates if within ~partition_sigma*σ of boundary
+    # Scale margin with partition_sigma: partition gap ≈ partition_sigma*(σ_i+σ_j), so an emitter
+    # can only be found twice within ~partition_sigma*σ of a boundary
     boundary_margin = partition_sigma * median(sigmas)
 
     # Per-partition results (filled in parallel, largest-first for load balance)
-    partition_emitters = Vector{Vector{SMLMData.Emitter2DFit{Float64}}}(undef, n_partitions)
-    partition_boundary = Vector{Vector{Bool}}(undef, n_partitions)
+    partition_found = Vector{Vector{PartitionEstimate}}(undef, n_partitions)
     partition_dahl = Vector{Vector{Int}}(undef, n_partitions)  # per-loc Dahl labels (τ-finder)
     # Per-emitter motion records (v̂ μm, per-axis velocity variance μm², member count n),
-    # aligned with partition_emitters — motion only.
+    # aligned with partition_found — motion only.
     _MotionRec = Tuple{Vector{Float64}, Vector{Float64}, Int}
     partition_velocities = [_MotionRec[] for _ in 1:n_partitions]
 
     # Sort by partition size descending so large (expensive) partitions start first.
     # Use @spawn (dynamic scheduling) for better load balance across heavy-tailed sizes.
     pid_order = sortperm([length(p.locs) for p in partitions], rev=true)
+
+    # Per-localization partition: the one in which the localization is core; a neighbor's
+    # overlap copy does not change it
+    loc_partition_ids = zeros(Int, length(locs))
+    for pid in 1:n_partitions
+        p = partitions[pid]
+        for (j, idx) in enumerate(p.original_indices)
+            p.is_overlap[j] || (loc_partition_ids[idx] = pid)
+        end
+    end
 
     mapn_done = Threads.Atomic{Int}(0)
     mapn_log_interval = max(1, n_partitions ÷ 20)  # ~20 log lines total
@@ -978,15 +995,12 @@ function _run_bagol_collapsed(
             if motion === :linear
                 # Per-emitter motion posterior, aligned with emitters_i (both ordered by
                 # sorted unique Dahl label). Report μ̂(t0) as the emitter position and carry
-                # v̂ alongside so it flows through the same overlap-filter + boundary-dedup.
+                # v̂ alongside so it flows through the same merge at the cuts.
                 mep = motion_emitter_params(states[pid]._loc_precs, states[pid].spatial.Λv, dahl_assignments)
                 vel_i = Vector{_MotionRec}(undef, length(emitters_i))
                 if length(mep) == length(emitters_i)
                     for (ki, (μ̂, v̂, Σμ, Σv, n)) in enumerate(mep)
-                        e = emitters_i[ki]
-                        e.x = μ̂[1]; e.y = μ̂[2]
-                        e.σ_x = sqrt(max(Σμ[1,1], 0.0)); e.σ_y = sqrt(max(Σμ[2,2], 0.0)); e.σ_xy = Σμ[1,2]
-                        vel_i[ki] = (collect(Float64, v̂), [Float64(Σv[d,d]) for d in 1:length(v̂)], n)
+                        vel_i[ki] = _set_motion!(emitters_i[ki], μ̂, v̂, Σμ, Σv, n)
                     end
                 else
                     # rare estimate_mapn_overlap fallback (count mismatch): keep static
@@ -1000,9 +1014,8 @@ function _run_bagol_collapsed(
                 error("Partition $pid ($(length(partition.locs)) locs): estimate_mapn_overlap returned " *
                       "0 emitters from $(length(samples)) samples (k_dahl=$k_dahl).")
             end
-            bflags = [emitter_near_boundary(e, partition, boundary_margin) for e in emitters_i]
-            partition_emitters[pid] = emitters_i
-            partition_boundary[pid] = bflags
+            partition_found[pid] = partition_estimates(emitters_i, dahl_assignments, partition,
+                                                       pid, boundary_margin, loc_partition_ids)
             # Free sample/PSM memory after extraction (large for big partitions)
             partition_samples[pid] = PartitionSamples(thin=typemax(Int))
             partition_psms[pid] = PSMAccumulator()
@@ -1038,73 +1051,36 @@ function _run_bagol_collapsed(
         _dahl_out[] = global_labels
     end
 
-    # Filter overlap emitters by position: keep an emitter when its nearest localization in
-    # the partition is core, discard it when that localization is an overlap copy (the
-    # sibling partition that holds it as core reports the emitter).
-    n_overlap_discarded = 0
-    for pid in 1:n_partitions
-        any(partitions[pid].is_overlap) || continue  # no overlap locs in this partition
-        partition = partitions[pid]
-        is_ov = partition.is_overlap
-        keep = Bool[]
-        for e in partition_emitters[pid]
-            # the emitter is "core" if its nearest core loc is at least as close as its
-            # nearest overlap loc
-            min_d_core = Inf
-            min_d_overlap = Inf
-            for (li, loc) in enumerate(partition.locs)
-                d = (e.x - loc.x)^2 + (e.y - loc.y)^2
-                if is_ov[li]
-                    d < min_d_overlap && (min_d_overlap = d)
-                else
-                    d < min_d_core && (min_d_core = d)
-                end
-            end
-            push!(keep, min_d_core <= min_d_overlap)
-        end
-        n_discard = count(.!keep)
-        if n_discard > 0
-            partition_emitters[pid] = partition_emitters[pid][keep]
-            partition_boundary[pid] = partition_boundary[pid][keep]
-            motion === :linear && (partition_velocities[pid] = partition_velocities[pid][keep])
-            n_overlap_discarded += n_discard
-        end
-    end
-    if n_overlap_discarded > 0
-        _log_progress("  Overlap discard: $n_overlap_discarded emitters removed (nearest localization is an overlap copy)")
-    end
-
-    # Flatten results (preserving partition order)
-    all_emitters = SMLMData.Emitter2DFit{Float64}[]
-    partition_ids = Int[]
-    is_near_boundary = Bool[]
-    all_velocities = _MotionRec[]        # aligned with all_emitters (motion only)
-    for pid in 1:n_partitions
-        for (j, emitter) in enumerate(partition_emitters[pid])
-            push!(all_emitters, emitter)
-            push!(partition_ids, pid)
-            push!(is_near_boundary, partition_boundary[pid][j])
-            motion === :linear && push!(all_velocities, partition_velocities[pid][j])
-        end
-    end
-    # Deduplicate boundary emitters (thread velocities through the same keep mask under motion)
-    n_pre_dedup = length(all_emitters)
-    n_boundary = count(is_near_boundary)
+    # One list for the field. Each emitter is reported by the partition in which most of its
+    # localizations are core; emitters that this rule reports twice, or not at all, near a cut are
+    # computed again from the localizations of all their estimates (combine_partitions).
+    estimates = reduce(vcat, partition_found)
+    velocities = motion === :linear ? reduce(vcat, partition_velocities) : _MotionRec[]
+    merged_emitters = SMLMData.Emitter2DFit{Float64}[]
     final_velocities = _MotionRec[]
-    if !isempty(all_emitters)
-        if motion === :linear
-            merged_emitters, _dedup_keep = deduplicate_boundary_emitters(
-                all_emitters, partition_ids, is_near_boundary, boundary_margin; return_keep = true)
-            final_velocities = all_velocities[_dedup_keep]
-        else
-            merged_emitters = deduplicate_boundary_emitters(
-                all_emitters, partition_ids, is_near_boundary, boundary_margin)
+    n_merged = 0
+    partition_k = zeros(Int, n_partitions)               # emitters of the list by partition
+    for (i, members) in combine_partitions(estimates, partitions, boundary_margin)
+        emitter = estimates[i].emitter
+        partition_k[isempty(members) ? estimates[i].partition : emitter_home(members, loc_partition_ids)] += 1
+        if !isempty(members)
+            n_merged += 1
+            emitter = emitter_from_members(locs, members, emitter.id)
         end
-    else
-        merged_emitters = SMLMData.Emitter2DFit{Float64}[]
+        if motion === :linear
+            velocity = velocities[i]
+            if !isempty(members)
+                sp = states[1].spatial
+                precisions = precompute_loc_precisions(locs[members], sp)
+                params = only(motion_emitter_params(precisions, sp.Λv, ones(Int, length(members))))
+                velocity = _set_motion!(emitter, params...)
+            end
+            push!(final_velocities, velocity)
+        end
+        push!(merged_emitters, emitter)
     end
-    n_deduped = n_pre_dedup - length(merged_emitters)
-    _log_progress("  Dedup: $n_pre_dedup → $(length(merged_emitters)) emitters ($n_deduped removed, $n_boundary near boundary)")
+    _log_progress("  $(length(estimates)) estimates in $n_partitions partitions → " *
+                  "$(length(merged_emitters)) emitters ($n_merged merged at cuts)")
 
     # posterior_k: the field's total K per recorded iteration (recorded after each sync block)
     posterior_k = field_k_counts
@@ -1153,21 +1129,8 @@ function _run_bagol_collapsed(
         end
     end
 
-    # Per-partition emitter counts (from MAP-N extraction, before deduplication)
-    partition_k = [length(partition_emitters[pid]) for pid in 1:n_partitions]
-
-    # Per-localization partition IDs (for partition-colored renders): the partition in which
-    # each localization is core; a neighbor's overlap copy does not relabel it
-    loc_partition_ids = zeros(Int, length(locs))
-    for pid in 1:n_partitions
-        p = partitions[pid]
-        for (j, idx) in enumerate(p.original_indices)
-            p.is_overlap[j] || (loc_partition_ids[idx] = pid)
-        end
-    end
-
     # Aggregate recovered per-emitter velocities for the motion diagnostics output.
-    # final_velocities is aligned with merged_emitters (through overlap-filter + dedup);
+    # final_velocities is aligned with merged_emitters;
     # drop the rare NaN-placeholder rows from the estimate_mapn_overlap fallback.
     _motion_diag = nothing
     if motion === :linear

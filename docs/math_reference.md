@@ -595,7 +595,7 @@ gates use Dahl, not peak-K.**
 ## 10. Partitioned BaGoL
 
 Precision-weighted DBSCAN partitioning, optional bridge refinement, parallel
-chains per partition, boundary deduplication via Hungarian matching. See
+chains per partition, one list of emitters from the partitions' lists (Section 10.3). See
 `src/partition.jl`, `src/partitioned.jl`.
 
 ### 10.1 Precision-weighted DBSCAN
@@ -631,10 +631,27 @@ plain-DBSCAN behavior.
 ### 10.3 Oversized partitions and overlap
 
 Clusters larger than `max_partition_size` are split by METIS on a
-precision-weighted kNN graph. Optional overlap localizations are added around
-sub-partition boundaries so local chains have spatial context. Emitters
-primarily supported by overlap localizations are discarded during final
-partition merge.
+precision-weighted kNN graph. Optional overlap localizations (copies of a
+neighbor's) are added around sub-partition boundaries so local chains have
+spatial context. A piece reports the emitters most of whose
+localizations are core in it.
+
+Near a cut that rule can report an emitter twice or not at all. Two estimates
+from different pieces, made from the localization sets $S_a$ and $S_b$, are of one
+emitter when their distance is below $2\sqrt{\operatorname{tr}C_a + \operatorname{tr}C_b}$
+and, with $H$ the localizations that both pieces hold,
+
+$$|S_a \cap S_b| > \tfrac12\, |(S_a \cup S_b) \cap H| .$$
+
+Without copies ($H$ empty) the distance alone decides, and it must also be below
+`partition_sigma` times the median uncertainty. An emitter that both
+report, or neither, is computed again from $S_a \cup S_b$: number, position and
+covariance are those of Section 5.5 for that set, so a localization that both
+estimates used counts once. An emitter that neither reports is returned only if
+most of $S_a \cup S_b$ is in no reported emitter.
+
+**Code:** `_flag_cuts!` in `src/partition.jl`; `match_across_partitions` and
+`combine_partitions` in `src/partitioned.jl`.
 
 ---
 
