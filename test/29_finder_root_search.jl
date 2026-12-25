@@ -11,22 +11,28 @@ rootsearch_mstep_rb(d, s2, grid, ix; ks_noise = 0.01, interpolate = false) =
     # Synthetic finder results exercise the automatic-application policy without
     # a finder E-step or BaGoL run. A censored result must be rejected before its
     # tau_hat_um is even read.
-    censored = (; censored = true, converged = false, tau_max_um = 0.05)
+    many = [(; n_pairs = 11)]
+    censored = (; censored = true, converged = false, tau_max_um = 0.05, instr = many)
     @test_throws ErrorException SMLMBaGoL._auto_se_adjust_from_finder(censored)
     @test_throws r"no self-consistent tau at or below tau_max_um=0\.05 μm \(censored at the cap\).*over-merging or a model mismatch.*numeric se_adjust \(μm\).*subset with estimate_se_adjust" SMLMBaGoL._auto_se_adjust_from_finder(censored)
     for converged in (true, false)
         found = (; censored = false, converged, tau_hat_um = 0.006, tau_max_um = 0.05,
-                   start_overmerged = true, path_um = [(0.008, 0.007)])
+                   start_overmerged = true, path_um = [(0.008, 0.007)], instr = many)
         @test SMLMBaGoL._auto_se_adjust_from_finder(found) == 0.006
     end
     # A start at or below the root breaks the method's premise: refused, with both numbers.
     below = (; censored = false, converged = true, tau_hat_um = 0.0093, tau_max_um = 0.05,
-               start_overmerged = false, path_um = [(0.008, 0.0088)])
+               start_overmerged = false, path_um = [(0.008, 0.0088)], instr = many)
     @test_throws r"refused its own estimate of 9\.3 nm.*started at 8\.0 nm.*larger start does not settle.*numeric se_adjust" SMLMBaGoL._auto_se_adjust_from_finder(below)
     # No E-step with a pair: there is nothing to estimate, and the start value is not applied.
     none = (; censored = false, converged = false, tau_hat_um = 0.008, tau_max_um = 0.05,
-              start_overmerged = false, path_um = Tuple{Float64, Float64}[])
+              start_overmerged = false, path_um = Tuple{Float64, Float64}[], instr = NamedTuple[])
     @test (@test_logs (:warn, r"cannot be estimated") SMLMBaGoL._auto_se_adjust_from_finder(none)) == 0.0
+    # With ten pairs or fewer the same two failures are chance: no stop, no correction, a word.
+    for failed in (merge(censored, (; start_overmerged = true)), below)
+        few = merge(failed, (; instr = [(; n_pairs = 10)]))
+        @test (@test_logs (:warn, r"from 10 pair\(s\).*no correction is applied") SMLMBaGoL._auto_se_adjust_from_finder(few)) == 0.0
+    end
 end
 
 # The finder searches for the self-consistent τ g* = m(g*) (E-step + M-step).

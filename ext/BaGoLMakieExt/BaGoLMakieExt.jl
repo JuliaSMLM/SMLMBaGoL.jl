@@ -587,14 +587,17 @@ function SMLMBaGoL.plot_se_adjust(result; output_dir::String = "output",
     axislegend(ax1, position = :rt, framevisible = false, labelsize = 10)
 
     # Panel 2 — empirical CDF − Rayleigh(1) at τ̂ + SPATIAL-BLOCK bootstrap band
-    # (block = independent unit, NOT raw pairs: a raw-pair band is spuriously tight)
-    ax2 = Axis(fig[1, 2], title = "2. empirical CDF − Rayleigh(1) at τ̂ (block-bootstrap 95%)",
+    # (block = independent unit, NOT raw pairs: a raw-pair band is spuriously tight). Too few
+    # blocks for a confidence interval are too few for the band.
+    with_band = result.n_blocks >= SMLMBaGoL._MIN_CI_TILES
+    ax2 = Axis(fig[1, 2], title = "2. empirical CDF − Rayleigh(1) at τ̂ " *
+                   (with_band ? "(block-bootstrap 95%)" : "(no band: $(result.n_blocks) block(s))"),
                xlabel = "z = d/√(σ²+2τ̂²)", ylabel = "CDF − Rayleigh(1)")
     zgrid = collect(0.05:0.05:4.0)
     ediff(z) = [count(<=(r), z) / length(z) - ray1_cdf(r) for r in zgrid]
     rng = MersenneTwister(seed); boots = Vector{Vector{Float64}}()
-    for _ in 1:n_boot
-        bi = SMLMBaGoL._block_indices(pos, 1.0, rng)
+    for _ in 1:(with_band ? n_boot : 0)
+        bi = SMLMBaGoL._block_indices(pos, dg.block_um, rng)
         isempty(bi) || push!(boots, ediff([d[i] / sqrt(s2[i] + 2τh^2) for i in bi]))
     end
     if !isempty(boots)

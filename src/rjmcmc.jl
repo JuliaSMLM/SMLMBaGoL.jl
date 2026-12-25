@@ -124,7 +124,16 @@ end
 # start that was not above the root (the method's premise). In the second case close
 # structures merged into one group look like extra localization error, and the search climbs
 # to a self-consistent but false τ. No E-step with a pair to compare: nothing to estimate.
+# From a few pairs the search misses its start by chance: in simulated fields of one or a few
+# molecules, up to 20% of runs with 10 pairs or fewer and 0 to 5% with more. That is no sign of
+# merged molecules, so it does not stop the run; the value is not used either.
+const _FEW_PAIRS = 10
 function _auto_se_adjust_from_finder(finder)
+    if (finder.censored || !finder.start_overmerged) && !isempty(finder.instr) &&
+            first(finder.instr).n_pairs <= _FEW_PAIRS
+        @warn "se_adjust=:auto: tau could not be estimated from $(first(finder.instr).n_pairs) pair(s) of localizations; no correction is applied. Measure the extra error on more data and pass it as a numeric se_adjust (μm)."
+        return 0.0
+    end
     finder.censored && throw(ErrorException(
         "se_adjust=:auto finder found no self-consistent tau at or below " *
         "tau_max_um=$(finder.tau_max_um) μm (censored at the cap). " *
@@ -218,7 +227,9 @@ n_j ~ NegBin(shape, shape/(shape + μ)) localizations per emitter (mean μ), whe
   When the first E-step has `m(g_start) ≥ g_start`, the start was not above the root and
   the run stops with an `ErrorException`: merged close molecules and a larger τ look the
   same there. So `:auto` only ever applies a τ below its 8 nm start; measure a larger one on
-  isolated molecules and pass it as a number. When no group holds two localizations, no correction is applied (a warning).
+  isolated molecules and pass it as a number. When no group holds two localizations, or the
+  search fails either way on 10 pairs of localizations or fewer, no correction is applied (a
+  warning).
 - `force_se_adjust=false`: Override the already-corrected guard (intentional double-count).
 
 # MCMC Arguments
@@ -567,6 +578,7 @@ function _run_bagol_collapsed(
             # nor output/IO settings). Visible afterwards as
             # diagnostics.se_finder.bagol_kwargs.
             _fres = estimate_se_adjust(smld; return_diagnostics = keep_se_finder,
+                n_boot = keep_se_finder ? 200 : 0,      # nothing else reads the interval
                 partition_sigma, min_partition_size, max_partition_size,
                 skip_partition_size,
                 overlap, bridge_ratio, min_split_size, spatial_model, intensity_bandwidth,

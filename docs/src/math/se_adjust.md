@@ -24,7 +24,8 @@ The finder estimates ``\tau`` by minimizing the **Kolmogorov–Smirnov** distanc
 empirical CDF of the ``z`` and this reference:
 
 ```math
-\hat{\tau} = \arg\min_{\tau}\ \max_i \left| \frac{i}{n} - \big(1 - e^{-z_{(i)}^2/2}\big) \right|.
+\hat{\tau} = \arg\min_{\tau}\ \max_i \max\left\{ \frac{i}{n} - F(z_{(i)}),\;
+F(z_{(i)}) - \frac{i-1}{n} \right\} .
 ```
 
 ![Scaled-distance distribution at under, correct, and over τ](../assets/se_dist.png)
@@ -69,7 +70,8 @@ self-consistent at a too-small τ. The result reports `start_overmerged=true`
 only when the first E-step has `m(g_start) < g_start` (false without an evaluation).
 When `m(g_start) ≥ g_start`, the finder warns with both values in nm and advises
 a start above the expected τ. `run_bagol(se_adjust=:auto)` stops with an error when
-`start_overmerged=false`, because merged close molecules and a larger τ look the same there.
+`start_overmerged=false`, because merged close molecules and a larger τ look the same there;
+with 10 pairs of localizations or fewer it warns and applies no correction.
 For a larger start, call `estimate_se_adjust` directly and pass its estimate as
 a numeric `se_adjust` to `run_bagol`.
 
@@ -100,7 +102,9 @@ when censored, for a 95% confidence interval conditional on that grouping. The
 same grouping supplies `ks_at_hat`, diagnostics and bootstrap censor counts.
 The bootstrap uses the same extending M-step and cap independently in each replicate
 and excludes nonfinite replicate estimates before calculating quantiles;
-`n_boot_censored` counts replicates censored at that cap. The estimator is
+`n_boot_censored` counts replicates censored at that cap. The blocks are tiles of
+`block_um` (1 μm). A field whose pairs fall in fewer than five of them gives no interval
+(`NaN`, with a warning); `n_blocks` is their number. The estimator is
 **isotropic**: it uses one per-localization uncertainty (the reported
 ``\sigma_x``) and a single scalar ``\tau``, so it is intended for data with roughly
 isotropic localization precision.

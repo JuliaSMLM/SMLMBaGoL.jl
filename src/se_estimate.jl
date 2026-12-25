@@ -183,11 +183,20 @@ function _ks_rayleigh1(d, s2, tau_nm, idxs, z = nothing, buf = nothing)
     _ks_rayleigh1_sorted!(z, buf)
 end
 
-function _ks_rayleigh1_sorted!(z, buf)
-    sort!(z; scratch = buf)
+_rayleigh1_cdf(z) = 1 - exp(-z^2 / 2)
+
+# Kolmogorov–Smirnov distance of the sorted values `z` from `cdf`, over the ranks `ranks`. The
+# empirical distribution jumps from (i-1)/n to i/n at z[i], and the largest gap can be on either
+# side of a jump.
+function _ks_distance(cdf, z, ranks = eachindex(z))
     n = length(z)
-    maximum(abs(i / n - (1 - exp(-z[i]^2 / 2))) for i in 1:n)
+    maximum(ranks) do i
+        F = cdf(z[i])
+        max(i / n - F, F - (i - 1) / n)
+    end
 end
+
+_ks_rayleigh1_sorted!(z, buf) = _ks_distance(_rayleigh1_cdf, sort!(z; scratch = buf))
 
 # KS over a grid of τ (nm). One call allocates one scaled-distance buffer and one sort
 # workspace, both the size of the index set, and reuses them for every grid point.
@@ -266,7 +275,7 @@ function _ks_rayleigh1_tail(d, s2, tau_nm, idxs; qlo = 0.85, qhi = 0.99)
     n = length(z)
     lo = max(1, ceil(Int, qlo * n)); hi = min(n, floor(Int, qhi * n))
     lo ≥ hi && return NaN
-    maximum(abs(i / n - (1 - exp(-z[i]^2 / 2))) for i in lo:hi)
+    _ks_distance(_rayleigh1_cdf, z, lo:hi)
 end
 
 # SIGNED upper-tail ratio: mean empirical z over [qlo,qhi] vs the Rayleigh(1)
@@ -312,6 +321,11 @@ function _block_indices(pos, block_um, rng)
     picks = [rand(rng, 1:length(tiles)) for _ in eachindex(tiles)]
     _expand_block_indices(tiles, picks)
 end
+
+# Fewest tiles holding pairs that give a confidence interval. In simulated fields with a known
+# grouping the 95% interval held the true τ in 0, 45 to 48, 68 to 72 and 74 to 79% of the fields
+# for 1, 2, 3 and 4 tiles, and in 77 to 90% for 5 to 20.
+const _MIN_CI_TILES = 5
 
 # Draw tile numbers serially to preserve the RNG stream; only active resamples
 # expand pair indices and allocate M-step scratch on the worker threads.
@@ -551,7 +565,12 @@ A `NamedTuple` with τ values in **μm**:
   a censored result is a lower bound, not a root
 - `ci_lo_um`, `ci_hi_um` — spatial-block-bootstrap 95% CI, conditional on the grouping of
   the E-step nearest `tau_hat_um`, or the censoring E-step when `censored=true`
-  (it omits E-step variability; nonfinite bootstrap estimates are excluded)
+  (it omits E-step variability; nonfinite bootstrap estimates are excluded). `NaN`, with a
+  warning, when the pairs fall in fewer than 5 blocks of `block_um`. The interval shows the
+  scatter between blocks, not the offset of the tie rule (`ks_noise`), which puts τ̂ about
+  0.2 nm high for a known grouping: in such simulations intervals from 5 to 20 blocks held the
+  true τ in 77 to 90% of the fields
+- `n_blocks` — number of blocks of `block_um` that hold pairs
 - `ks_at_hat` — KS-to-Rayleigh(1) at the estimate (lower = better fit)
 - `n_bagol` — number of BaGoL E-steps run (the search length)
 - `path_um` — the search trajectory as `(g, m)` pairs (grouping τ, M-step τ)
@@ -754,8 +773,15 @@ function estimate_se_adjust(smld::SMLMData.SMLD;
     # allocates its own scratch), so `_bootstrap_msteps` threads them after drawing
     # every block pick SERIALLY: the exact MersenneTwister(seed) stream, so the CI is
     # bit-identical to a serial loop.
-    boots, n_boot_censored = _bootstrap_msteps(d, s2, pos, grid; n_boot, block_um, seed,
-                                               ks_noise, cap_nm)
+    # Resampling a few blocks says next to nothing about τ̂ (one block: the same value each
+    # time, an interval of zero width), so too few give no interval.
+    n_blocks = length(_block_tiles(pos, block_um))
+    enough_blocks = n_blocks >= _MIN_CI_TILES
+    if n_boot > 0 && 0 < n_blocks && !enough_blocks
+        @warn "estimate_se_adjust: no confidence interval, because the pairs of localizations fall in $n_blocks block(s) of $block_um μm and at least $_MIN_CI_TILES are needed. The estimate itself does not depend on the blocks. For an interval use a larger field, or call estimate_se_adjust with a smaller block_um that is still wider than one molecule."
+    end
+    boots, n_boot_censored = _bootstrap_msteps(d, s2, pos, grid; block_um, seed, ks_noise, cap_nm,
+                                               n_boot = enough_blocks ? n_boot : 0)
     lo, hi = isempty(boots) ? (NaN, NaN) : quantile(boots, [0.025, 0.975])
     ks_at = isempty(d) ? NaN : _ks_rayleigh1(d, s2, τ, eachindex(d))
 
@@ -763,7 +789,7 @@ function estimate_se_adjust(smld::SMLMData.SMLD;
     if return_diagnostics
         # Compact arrays for BaGoLMakieExt — it PLOTS these, never re-runs BaGoL.
         diagnostics = (; d_nm = d, s2_nm2 = s2, pos_um = pos, tau_hat_nm = τ,
-                       grid_nm = grid,
+                       grid_nm = grid, block_um,
                        ks_path = _ks_rayleigh1_curve(d, s2, grid, eachindex(d)))
     end
 
@@ -772,7 +798,7 @@ function estimate_se_adjust(smld::SMLMData.SMLD;
        path_um = [(gᵢ / 1000, mᵢ / 1000) for (gᵢ, mᵢ) in path],
        converged = found.converged, method_path = found.method_path,
        censored, start_overmerged, grid_top_um = maximum(grid) / 1000, tau_max_um,
-       n_boot_censored,
+       n_boot_censored, n_blocks,
        instr, grouping, bagol_kwargs = _kw_used, diagnostics,
        graph_cached = _ng !== nothing, graph_est_gb = graph_est[],
        bracket_um = (found.bracket_nm[1] / 1000, found.bracket_nm[2] / 1000))
@@ -798,9 +824,7 @@ _halfnormal_cdf(z) = 2 * cdf(Normal(), z) - 1
 function _ks_halfnormal(d, s2, g_nm, idxs)
     isempty(idxs) && return NaN
     g2 = g_nm^2
-    z = sort!([abs(d[k]) / sqrt(s2[k] + 2g2) for k in idxs])
-    n = length(z)
-    maximum(abs(i / n - _halfnormal_cdf(z[i])) for i in 1:n)
+    _ks_distance(_halfnormal_cdf, sort!([abs(d[k]) / sqrt(s2[k] + 2g2) for k in idxs]))
 end
 
 # Per-axis M-step: g minimizing the Half-Normal KS over the grid. `ks_noise>0`

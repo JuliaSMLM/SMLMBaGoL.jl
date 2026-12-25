@@ -176,7 +176,8 @@ from `m(g_start) < g_start` at the first E-step (false if there is no evaluation
 When `m(g_start) ≥ g_start`, it warns with both values in nm, and `:auto` stops with an
 error that gives the refused estimate: from such a start, close molecules merged into one
 group cannot be told from a larger τ, and a larger start gives the merged molecules the same
-false value. So `:auto` only ever applies a τ below 8 nm. Measure a larger one on isolated
+false value. With 10 pairs of localizations or fewer, where the search misses its start by chance,
+`:auto` warns and applies no correction instead. So `:auto` only ever applies a τ below 8 nm. Measure a larger one on isolated
 molecules (well apart, one spot each) and pass it as a numeric `se_adjust`.
 
 The automatic estimator is **isotropic** — it finds a single scalar `τ`, then reports and
