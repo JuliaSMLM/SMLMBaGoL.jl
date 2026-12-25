@@ -74,7 +74,8 @@ using SMLMData
 # Group localizations into emitters — returns (BasicSMLD, BaGoLDiagnostics)
 result_smld, diagnostics = run_bagol(smld)
 
-# Grouped emitter positions (Emitter2DFit, with posterior uncertainties)
+# Grouped emitter positions (Emitter2DFit, with posterior uncertainties);
+# their field `photons` holds the number of localizations, not photons
 result_smld.emitters
 
 # Posterior summary

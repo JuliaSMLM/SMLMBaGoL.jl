@@ -50,7 +50,8 @@ result_smld, diagnostics = run_bagol(locs; camera=camera)
 It returns a tuple `(result_smld, diagnostics)`:
 
 - `result_smld` — a `BasicSMLD` whose `emitters` are the grouped emitters
-  (`Emitter2DFit`, each carrying a posterior position uncertainty),
+  (`Emitter2DFit`, each carrying a posterior position uncertainty). Their field `photons`
+  holds the **number of localizations** of the emitter, not photons.
 - `diagnostics` — a [`BaGoLDiagnostics`](@ref) summarizing the posterior (see
   [What you get back](#What-you-get-back)).
 

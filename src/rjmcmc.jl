@@ -172,6 +172,9 @@ end
     run_bagol(smld::SMLD; kwargs...) -> (BasicSMLD, BaGoLDiagnostics)
 
 Run BaGoL analysis on an SMLD. Returns grouped emitters as BasicSMLD and diagnostics.
+The field `photons` of a returned emitter holds its **number of localizations**, not photons.
+The localizations of all data sets of `smld` are taken as one recording of one field; run
+different samples one by one.
 
 Uses precision-weighted DBSCAN to partition localizations, then runs parallel
 collapsed Gibbs MCMC on each partition with global hierarchical updates.

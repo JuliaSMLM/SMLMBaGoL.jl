@@ -461,7 +461,7 @@ output_emitter_type(::Type{<:ClusterStats{3}}) = SMLMData.Emitter3DFit{Float64}
 
 Build the output emitter for a cluster from its posterior mean + covariance.
 Dispatches on the feature dimension: 2D → Emitter2DFit, 3D → Emitter3DFit.
-photons = number of localizations in the cluster.
+The field `photons` holds the number of localizations in the cluster, not photons.
 """
 function make_emitter(cs::ClusterStats{2}, id::Int)
     mx, my = posterior_mean(cs)

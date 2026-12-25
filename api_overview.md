@@ -21,6 +21,8 @@ run_bagol(smld, cfg::BaGoLConfig)                                      # config-
 
 Runs the full partitioned pipeline (precision-weighted DBSCAN → per-partition collapsed
 Gibbs → boundary dedup → MAP-N). Returns the grouped emitters as an SMLD plus diagnostics.
+The field `photons` of a returned emitter holds its number of localizations, not photons
+(column `n_localizations` of the `emitters.csv` that `write_report` writes).
 
 Key keyword arguments (defaults shown):
 

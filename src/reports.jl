@@ -393,7 +393,8 @@ Write standard report files to disk. No plotting dependencies required.
 
 Creates:
 - `summary.txt` — human-readable summary
-- `emitters.csv` — emitter positions and uncertainties
+- `emitters.csv` — one line per emitter: position and standard deviations (μm), covariance
+  (μm²), number of localizations
 - `metrics.json` — machine-readable metrics (if GT available)
 - `posterior_image.png` — posterior density image (if available)
 """
@@ -484,9 +485,10 @@ end
 
 function _write_emitters_csv(report, path)
     open(path, "w") do io
-        println(io, "x_um,y_um,sigma_x_um,sigma_y_um,sigma_xy,photons")
+        # run_bagol's emitters hold their number of localizations in the field `photons`
+        println(io, "x_um,y_um,sigma_x_um,sigma_y_um,sigma_xy,n_localizations")
         for e in report.emitters
-            println(io, "$(e.x),$(e.y),$(e.σ_x),$(e.σ_y),$(e.σ_xy),$(e.photons)")
+            println(io, "$(e.x),$(e.y),$(e.σ_x),$(e.σ_y),$(e.σ_xy),$(round(Int, e.photons))")
         end
     end
     println("Saved: $path ($(length(report.emitters)) emitters)")
