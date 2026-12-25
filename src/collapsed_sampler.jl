@@ -482,6 +482,9 @@ function make_emitter(cs::ClusterStats{3}, id::Int)
         0.0, 0.0, 1, 1, 0, id)
 end
 
+# The spatial model matters only where it holds more than the prior of a position (motion.jl).
+make_emitter(cs, ::AbstractSpatialModel, id::Int) = make_emitter(cs, id)
+
 function extract_emitters(state::CollapsedState,
                            locs::Vector{<:SMLMData.AbstractEmitter})
     ET = output_emitter_type(eltype(state.clusters))
@@ -491,7 +494,7 @@ function extract_emitters(state::CollapsedState,
         state.active[j] || continue
         cs.n == 0 && continue
         id += 1
-        push!(emitters, make_emitter(cs, id))
+        push!(emitters, make_emitter(cs, state.spatial, id))
     end
     return emitters
 end

@@ -171,15 +171,19 @@ motion_spatial(::Vector{<:SMLMData.AbstractEmitter}, σv::Real, la::Real, t0::Re
 _motion_sp_type(::Type{<:SMLMData.Emitter3DFit}) = MotionSpatial{3,9}
 _motion_sp_type(::Type{<:SMLMData.AbstractEmitter}) = MotionSpatial{2,4}
 
-# Accumulators that need a position without the velocity prior (e.g. PosteriorImage)
-# get the time-averaged static-block centroid/cov. The motion μ̂/v̂ (which need Λv) come
-# from `motion_posterior` and are surfaced via the diagnostics velocity output.
+# Without the velocity prior: the mean of the localizations and its covariance, as if the emitter
+# stood still. Good for matching clusters between samples; the reported position and its
+# uncertainty need Λv and come from `motion_posterior`.
 posterior_mean(cs::MotionClusterStats) = posterior_mean(cs.base)
 posterior_cov(cs::MotionClusterStats) = posterior_cov(cs.base)
 
-# Let extract_emitters / make_emitter work on a motion chain's final state (reports the
-# static-block centroid; motion μ̂/v̂ come from motion_posterior + the velocity output).
-make_emitter(cs::MotionClusterStats, id::Int) = make_emitter(cs.base, id)
+# The emitters of a motion chain's final state: position at the reference time.
+function make_emitter(cs::MotionClusterStats, sp::MotionSpatial, id::Int)
+    emitter = make_emitter(cs.base, id)            # for the number of localizations and the id
+    μ̂, v̂, Σμ, Σv = motion_posterior(cs, sp.Λv)
+    _set_motion!(emitter, μ̂, v̂, Σμ, Σv, Int(cs.n))
+    return emitter
+end
 output_emitter_type(::Type{<:MotionClusterStats{D,L}}) where {D,L} = output_emitter_type(ClusterStats{D,L})
 Base.propertynames(::MotionClusterStats) = (:base, :Bm, :C, :η_δ, :n, :Λ, :η, :quad, :log_det_sum)
 

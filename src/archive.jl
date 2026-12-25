@@ -229,7 +229,8 @@ extra declarations. For a recorded archive, touching the spatial model throws
 model and exposure via `spatial=` (e.g. `IntensitySpatial(map, n_locs)` or
 `FlatSpatial(log_area)`). This applies to flat archives too: sampling's field exposure
 share differs from a rebuilt padded area. Unrecorded archives (code 0) retain the legacy
-`FlatSpatial` placeholder. `MotionSpatial` replay is unsupported. The header records the
+`FlatSpatial` placeholder. `MotionSpatial` replay is unsupported, so accumulators of positions
+(`PosteriorImage`, `NNDistHist`) refuse the archive of a run with motion. The header records the
 sampling model (`archive.spatial_model`), but not the model's parameters or exposure.
 
 # Example
@@ -247,6 +248,10 @@ function compute_from_archive(::Type{T}, archive::BaGoLArchive,
     spatial isa MotionSpatial && throw(ArgumentError(
         "MotionSpatial is not supported for archive replay"))
     acc = T(; kwargs...)
+    archive.spatial_model === :motion && acc isa Union{_ImageAcc, NNDistHist} && throw(ArgumentError(
+        "the archive of a run with motion=:linear does not hold the motion model, so $T would get " *
+        "the mean of each emitter's localizations and not its position; run_bagol's own " *
+        "posterior_image uses the position"))
 
     assignments, μs, shapes = read_partition(archive, partition_id)
     n_locs = size(assignments, 1)

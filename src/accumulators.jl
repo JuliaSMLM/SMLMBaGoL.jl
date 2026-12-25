@@ -275,8 +275,17 @@ end
 # Internal: pixels the tiled image holds in memory.
 _stored_pixels(acc::_TiledPosteriorImage) = length(acc.tiles) * _TILE^2
 
-# Internal: pixel edges sized from the chain's localizations (snapped to `origin`'s lattice).
-function _auto_edges(acc::_ImageAcc, locs::Vector{<:SMLMData.AbstractEmitter})
+# Internal: how far (μm) the motion model can put an emitter's position, with its uncertainty,
+# beyond where a still one would be. The position is at mid-run, at most half the run from any
+# localization, so an end-to-end drift of standard deviation σv adds σv/2 to its uncertainty and
+# moves it by half the drift found.
+_motion_reach(σv::Real) = 4 * Float64(σv)
+_motion_reach(sp::MotionSpatial) = _motion_reach(1 / sqrt(sp.Λv[1, 1]))
+_motion_reach(::AbstractSpatialModel) = 0.0
+
+# Internal: pixel edges sized from the chain's localizations (snapped to `origin`'s lattice),
+# `reach` (μm) wider on every side.
+function _auto_edges(acc::_ImageAcc, locs::Vector{<:SMLMData.AbstractEmitter}, reach::Float64)
     xs = [loc.x for loc in locs]
     ys = [loc.y for loc in locs]
     ps = acc.pixel_size
@@ -284,7 +293,7 @@ function _auto_edges(acc::_ImageAcc, locs::Vector{<:SMLMData.AbstractEmitter})
     # (n_sigma = 4) fits inside this pad (with σ_xy ≠ 0 nearly so); only a single-localization
     # cluster at a corner of the partition can reach past it, losing at most ~0.3% of its
     # mass (dropped, not moved).
-    pad = 3 * maximum(max(loc.σ_x, loc.σ_y) for loc in locs) + ps
+    pad = 3 * maximum(max(loc.σ_x, loc.σ_y) for loc in locs) + ps + reach
     xmin, xmax = minimum(xs) - pad, maximum(xs) + pad
     ymin, ymax = minimum(ys) - pad, maximum(ys) + pad
     if acc.origin !== nothing
@@ -295,16 +304,18 @@ function _auto_edges(acc::_ImageAcc, locs::Vector{<:SMLMData.AbstractEmitter})
     return collect(xmin:ps:(xmax + ps)), collect(ymin:ps:(ymax + ps))
 end
 
-function _ensure_initialized!(acc::PosteriorImage, locs::Vector{<:SMLMData.AbstractEmitter})
+function _ensure_initialized!(acc::PosteriorImage, locs::Vector{<:SMLMData.AbstractEmitter},
+                              reach::Float64 = 0.0)
     acc.initialized && return
-    acc.edges_x, acc.edges_y = _auto_edges(acc, locs)
+    acc.edges_x, acc.edges_y = _auto_edges(acc, locs, reach)
     acc.image = zeros(length(acc.edges_x) - 1, length(acc.edges_y) - 1)
     acc.initialized = true
 end
 
-function _ensure_initialized!(acc::_TiledPosteriorImage, locs::Vector{<:SMLMData.AbstractEmitter})
+function _ensure_initialized!(acc::_TiledPosteriorImage, locs::Vector{<:SMLMData.AbstractEmitter},
+                              reach::Float64 = 0.0)
     acc.initialized && return
-    acc.edges_x, acc.edges_y = _auto_edges(acc, locs)
+    acc.edges_x, acc.edges_y = _auto_edges(acc, locs, reach)
     acc.nx = length(acc.edges_x) - 1
     acc.ny = length(acc.edges_y) - 1
     acc.dir = zeros(Int32, cld(acc.nx, _TILE), cld(acc.ny, _TILE))
@@ -647,12 +658,22 @@ function _xy_cov(cs::ClusterStats{3})
     c = posterior_cov(cs)
     return c[1], c[4], c[2]
 end
-_xy_cov(cs::MotionClusterStats) = _xy_cov(cs.base)
+
+# Internal: position, and x-y covariance block, of a cluster as the list of emitters gives them.
+# With motion the position is the one at the reference time, and its uncertainty includes that of
+# the velocity; the localizations' mean is where the emitter was on average while it was seen.
+_xy_mean(cs, _spatial) = posterior_mean(cs)
+_xy_mean(cs::MotionClusterStats, sp::MotionSpatial) = motion_posterior(cs, sp.Λv)[1]
+_xy_gaussian(cs, _spatial) = (posterior_mean(cs), _xy_cov(cs))
+function _xy_gaussian(cs::MotionClusterStats, sp::MotionSpatial)
+    μ̂, _, Σ, _ = motion_posterior(cs, sp.Λv)
+    return μ̂, (Σ[1, 1], Σ[1, 2], Σ[2, 2])
+end
 
 function accumulator_update!(acc::_ImageAcc, state::CollapsedState,
                              locs::Vector{<:SMLMData.AbstractEmitter},
                              μ::Float64, shape::Float64, iter::Int)
-    _ensure_initialized!(acc, locs)
+    _ensure_initialized!(acc, locs, _motion_reach(state.spatial))
     ov = acc.is_overlap
     weighted = ov !== nothing && any(ov)
     weighted && _core_counts!(acc._core, state, ov)
@@ -661,8 +682,7 @@ function accumulator_update!(acc::_ImageAcc, state::CollapsedState,
         (state.active[j] && cs.n > 0) || continue
         w = weighted ? acc._core[j] / cs.n : 1.0
         w > 0 || continue
-        mx, my = posterior_mean(cs)
-        Σ_xx, Σ_xy, Σ_yy = _xy_cov(cs)
+        (mx, my), (Σ_xx, Σ_xy, Σ_yy) = _xy_gaussian(cs, state.spatial)
         _deposit_gaussian!(acc, w, Float64(mx), Float64(my), Float64(Σ_xx), Float64(Σ_xy), Float64(Σ_yy))
     end
 end
@@ -800,7 +820,7 @@ function accumulator_update!(acc::NNDistHist, state::CollapsedState,
         state.active[j] || continue
         cs.n == 0 && continue
         n_pos += 1
-        mx, my = posterior_mean(cs)
+        mx, my = _xy_mean(cs, state.spatial)
         acc._pos_x[n_pos] = mx
         acc._pos_y[n_pos] = my
     end

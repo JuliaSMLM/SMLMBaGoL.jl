@@ -93,7 +93,8 @@ of motion; for 3D motion use `run_collapsed_chain` directly.
 
 When `motion=:linear`, each recovered emitter carries a posterior velocity
 ``\hat{\mathbf v}_k`` (and position ``\hat{\boldsymbol\mu}_k`` at the reference time) from
-``\hat{\boldsymbol\beta} = B^{-1}\mathbf b``. These are summarized in the diagnostics:
+``\hat{\boldsymbol\beta} = B^{-1}\mathbf b``. The posterior image shows the same position with its
+uncertainty, which includes that of the motion. The velocities are summarized in the diagnostics:
 
 ```julia
 result, diag = run_bagol(smld; motion=:linear, motion_sigma=0.002)

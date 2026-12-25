@@ -461,6 +461,9 @@ end
 function _set_motion!(e, μ̂, v̂, Σμ, Σv, n)
     e.x = μ̂[1]; e.y = μ̂[2]
     e.σ_x = sqrt(max(Σμ[1,1], 0.0)); e.σ_y = sqrt(max(Σμ[2,2], 0.0)); e.σ_xy = Σμ[1,2]
+    if e isa SMLMData.Emitter3DFit
+        e.z = μ̂[3]; e.σ_z = sqrt(max(Σμ[3,3], 0.0)); e.σ_xz = Σμ[1,3]; e.σ_yz = Σμ[2,3]
+    end
     return (collect(Float64, v̂), [Float64(Σv[d,d]) for d in 1:length(v̂)], n)
 end
 
