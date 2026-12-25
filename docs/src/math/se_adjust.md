@@ -130,5 +130,6 @@ self-guards against double-applying: data already corrected upstream (metadata
 ![se_adjust=0 over-splits one emitter; the correction recovers it](../assets/se_prepost.png)
 
 *A single emitter whose reported σ is underestimated. With `se_adjust=0` BaGoL over-splits it
-into three spurious emitters (left); with the estimated ``\hat\tau`` folded in it recovers the
-one true emitter (right) — the visible failure mode the correction removes.*
+into three spurious emitters (left); with the missing error folded in it recovers the one true
+emitter (right). The error added here, labeled ``\hat\tau`` in the figure, is the known one of the
+simulation, not an estimate.*

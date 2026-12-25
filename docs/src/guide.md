@@ -57,6 +57,10 @@ It returns a tuple `(result_smld, diagnostics)`:
 
 Positions and uncertainties are in **micrometers (μm)** throughout.
 
+The localizations of all data sets (`dataset`) of the input are taken as **one recording** of one
+field: localizations at the same place in two data sets are the same emitter. Run different samples
+one by one.
+
 ## Key options
 
 `run_bagol(smld; …)` exposes the model and sampler controls (defaults shown):

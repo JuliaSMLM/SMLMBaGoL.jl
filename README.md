@@ -79,7 +79,10 @@ Pkg.add("SMLMBaGoL")
 
 ```julia
 using SMLMBaGoL
-using SMLMData
+
+# Localizations to try it on: eight emitters on a circle of 100 nm, seen about 10 times each.
+# With your own data, `smld` is an SMLMData.BasicSMLD of localizations.
+smld = simulate_nmer(n=8, diameter=0.1).smld
 
 # Group localizations into emitters — returns (BasicSMLD, BaGoLDiagnostics)
 result_smld, diagnostics = run_bagol(smld)
@@ -96,7 +99,7 @@ diagnostics.posterior_k   # histogram of the field's total emitter count over th
 `run_bagol` also accepts a `Vector` of localizations directly, given a camera:
 
 ```julia
-result_smld, diagnostics = run_bagol(locs; camera=camera)
+result_smld, diagnostics = run_bagol(smld.emitters; camera=smld.camera)
 ```
 
 ## Key options

@@ -164,6 +164,9 @@ Generate synthetic SMLM localizations from known emitter positions.
 - `<number>` — NegBin with that shape (e.g., `5.0`)
 - `:fixed` — exactly `round(Int, mean_count)` per emitter
 
+An emitter that draws zero gets one localization, so at a small `mean_count` the emitters have more
+on average (`:exp` with 2.0 gives 2.33); `count_params.μ` is the average they have.
+
 # Photophysics modes
 - Default: photons from `Exponential(mean_photons)`, redrawn until `min_photons` passes,
   precision `σ = psf_sigma / √photons`

@@ -79,8 +79,9 @@ by comparison.*
 !!! note "Exact integral vs. the production path"
     ``\log P_{\text{locmix}}`` is precomputed on a grid (`log_marginal_likelihood_locmix`).
     The plug-in is exact only in the limit where the prior is flat over the posterior width of
-    ``\boldsymbol\theta``. The exact mixture integral (`log_ml_locmix`) is implemented and used
-    by the diagnostics, but the grid plug-in is the production path.
+    ``\boldsymbol\theta``. The exact mixture integral (`log_ml_locmix`) is implemented for
+    comparison. The sampler and the diagnostics' target both read the grid, so a check of one
+    against the other does not test the grid.
 
 ## Inhomogeneous Poisson process prior (`:ipp`)
 
