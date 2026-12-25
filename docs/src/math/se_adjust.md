@@ -124,8 +124,8 @@ before applying a censored result, since the cap is a lower bound that could
 over-merge the field. Pass a numeric `se_adjust` (μm), or estimate τ on a subset
 with `estimate_se_adjust`. Uncensored estimates are still applied when unconverged,
 with a progress-line note. The correction
-self-guards against double-applying: data already corrected upstream (metadata
-`sigma_corrected = true`) is skipped, and the finder refuses to run on already-corrected data.
+self-guards against double-applying: [`apply_se_adjust`](@ref) marks its output (metadata
+`sigma_corrected = true`), data so marked is skipped, and the finder refuses to run on it.
 
 ![se_adjust=0 over-splits one emitter; the correction recovers it](../assets/se_prepost.png)
 

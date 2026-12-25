@@ -163,14 +163,16 @@ end
 Return a copy of `smld` with per-localization σ inflated in quadrature by
 `se_adjust` (σ² → σ² + τ², per axis; see `run_bagol`'s `se_adjust`). No-op
 (returns `smld` unchanged) if `se_adjust` is 0 or the SMLD is already σ-corrected
-(unless `force_se_adjust`). Used by `run_bagol` and by renders to display the
+(unless `force_se_adjust`). The copy's metadata says so (`"sigma_corrected" => true`), so
+neither `run_bagol` nor a second call adds the error again. Used by renders to display the
 localization uncertainty BaGoL actually used.
 """
 function apply_se_adjust(smld::SMLMData.SMLD, se_adjust; force_se_adjust::Bool=false)
     md = hasproperty(smld, :metadata) ? smld.metadata : Dict{String,Any}()
     locs, tau, _ = _maybe_apply_se_adjust(smld.emitters, md, se_adjust, force_se_adjust)
     tau === nothing && return smld
-    return SMLMData.BasicSMLD(locs, smld.camera, smld.n_frames, smld.n_datasets, md)
+    marked = merge(md, Dict{String,Any}("sigma_corrected" => true))    # the input keeps its own
+    return SMLMData.BasicSMLD(locs, smld.camera, smld.n_frames, smld.n_datasets, marked)
 end
 
 # ============================================================================
@@ -195,7 +197,8 @@ n_j ~ NegBin(shape, shape/(shape + μ)) localizations per emitter (mean μ), whe
 - shape = 1: geometric (dSTORM), shape > 1: peaked (DNA-PAINT)
 
 # Partitioning Arguments
-- `partition_sigma=3.0`: DBSCAN threshold in sigma units (Inf = no partitioning)
+- `partition_sigma=3.0`: DBSCAN threshold in sigma units (Inf = no partitioning, whatever
+  `max_partition_size`)
 - `min_partition_size=0`: Minimum locs per partition (smaller clusters dropped as noise)
 - `max_partition_size=1000`: Cut partitions larger than this many localizations into pieces.
   Raise it when emitters have many localizations, to about 12 times the localizations per
@@ -204,7 +207,7 @@ n_j ~ NegBin(shape, shape/(shape + μ)) localizations per emitter (mean μ), whe
   cuts pieces that small. A partition no wider than about one emitter is never cut.
 - `bridge_ratio=0.0`: Optional DBSCAN bridge refinement strength
 - `min_split_size=3`: Minimum core component size for bridge refinement
-- `skip_partition_size=typemax(Int)`: Skip partitions larger than this
+- `skip_partition_size=typemax(Int)`: Leave out regions of at least this many localizations
 
 # Uncertainty Correction (standalone — leave 0 in the integrated pipeline)
 - `se_adjust=0.0`: Deliberately differs from `BaGoLConfig`'s `:auto`, so bare
@@ -238,7 +241,8 @@ n_j ~ NegBin(shape, shape/(shape + μ)) localizations per emitter (mean μ), whe
 - `burn_in=2000`: Burn-in iterations before recording. `n_iterations - burn_in` must be at
   least 5, since the emitter list is built from one assignment sample every 5 recorded
   iterations; both settings are checked before any work starts (ArgumentError).
-- `shape=2.0`: Initial Gamma shape (1=exponential, higher=more peaked)
+- `shape=2.0`: Initial Gamma shape (1=exponential, higher=more peaked). A learned shape stays
+  within 0.5 to 50, and a start outside is moved to the nearer end.
 - `learn_distribution=true`: Control count distribution learning.
   `true`=learn both μ and shape, `false`=fix both,
   `:mu`=learn μ only (fix shape), `:shape`=learn shape only (fix μ)
@@ -536,6 +540,7 @@ function _run_bagol_collapsed(
     end
     _learn_mu = learn_distribution === true || learn_distribution === :mu
     _learn_shape = learn_distribution === true || learn_distribution === :shape
+    _learn_shape && (shape = clamp(shape, _SHAPE_RANGE...))
     if rho !== nothing && rho <= 0.0
         throw(ArgumentError("rho must be positive when provided (got $rho)"))
     end
@@ -718,11 +723,16 @@ function _run_bagol_collapsed(
     xlim_final = posterior_xlim
     ylim_final = posterior_ylim
     if posterior_pixel_size > 0.0 && (xlim_final === nothing || ylim_final === nothing)
-        all_x = [loc.x for loc in locs]
-        all_y = [loc.y for loc in locs]
         pad = 3 * median([mean_sigma(loc) for loc in locs])
-        xlim_final = (Float64(minimum(all_x) - pad), Float64(maximum(all_x) + pad))
-        ylim_final = (Float64(minimum(all_y) - pad), Float64(maximum(all_y) + pad))
+        motion === :linear && (pad += _motion_reach(motion_sigma))
+        if xlim_final === nothing
+            all_x = [loc.x for loc in locs]
+            xlim_final = (Float64(minimum(all_x) - pad), Float64(maximum(all_x) + pad))
+        end
+        if ylim_final === nothing
+            all_y = [loc.y for loc in locs]
+            ylim_final = (Float64(minimum(all_y) - pad), Float64(maximum(all_y) + pad))
+        end
     end
 
     # Validate k_prior compatibility with spatial model BEFORE the @spawn

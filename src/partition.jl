@@ -78,11 +78,13 @@ Two localizations are neighbors if `||p_i - p_j|| / (σ_i + σ_j) < partition_si
 
 # Arguments
 - `locs`: Vector of localizations
-- `partition_sigma=3.0`: DBSCAN threshold in sigma units (Inf = no partitioning)
+- `partition_sigma=3.0`: DBSCAN threshold in sigma units (Inf = no partitioning: one partition of
+  all localizations, whatever `max_size`)
 - `min_size=0`: Minimum locs per partition (clusters below this are noise)
 - `max_size=1000`: Split partitions larger than this, except those no wider than about one
   emitter
-- `skip_size=typemax(Int)`: Skip partitions larger than this (Inf = never skip)
+- `skip_size=typemax(Int)`: Leave out clusters of at least this many localizations, whatever
+  `max_size` (default: none)
 - `boundary_margin=0.0`: Distance (μm) from the bounding box of a cluster, or from another piece
   of a cut one, within which a localization is flagged as boundary
   (0 = auto: partition_sigma×median(σ))
@@ -116,6 +118,7 @@ function partition_locs(
     if isempty(locs)
         return Partition{E}[], Partition{E}[]
     end
+    isinf(partition_sigma) && (max_size = typemax(Int))    # no partitioning: no cuts either
 
     # Auto boundary margin: scale with partition_sigma (partition gap ≈ partition_sigma*(σ_i+σ_j))
     sigmas = [mean_sigma(loc) for loc in locs]
@@ -160,7 +163,7 @@ function partition_locs(
         partition = Partition{E}(partition_id, cluster_locs, indices, is_boundary, 0)
 
         n_locs = length(cluster_locs)
-        if n_locs > max_size && n_locs >= skip_size
+        if n_locs >= skip_size
             # Too large, skip entirely
             push!(skipped, partition)
             partition_id += 1

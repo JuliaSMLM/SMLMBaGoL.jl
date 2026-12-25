@@ -4,6 +4,10 @@
 #   - μ = mean locs per emitter
 #   - shape = Gamma shape (1=exponential, higher=peaked)
 
+# Range of a learned shape. The walk refuses every step that ends outside it, so from a start
+# far outside it would never move: such a start is moved to the nearer end.
+const _SHAPE_RANGE = (0.5, 50.0)
+
 """
 Estimate initial shape from count variance.
 CV = 1/√shape → shape = 1/CV²
@@ -128,7 +132,7 @@ function _update_shape_collapsed(state::CollapsedState, μ::Float64,
     state.n_active == 0 && return shape_current
 
     shape_proposed = shape_current * exp(randn() * 0.3)
-    (shape_proposed < 0.5 || shape_proposed > 50.0) && return shape_current
+    _SHAPE_RANGE[1] <= shape_proposed <= _SHAPE_RANGE[2] || return shape_current
 
     # `shape` enters the DM partition prior only when γ is tied to shape (default
     # :dm with gamma=nothing). Then the per-cluster NB product equals P_count·
@@ -310,7 +314,7 @@ function _update_shape_collapsed_global!(states::AbstractVector{<:CollapsedState
     n_acc = 0
     for _ in 1:n_steps
         sh_prop = sh * exp(randn() * scale)
-        (sh_prop < 0.5 || sh_prop > 50.0) && continue
+        _SHAPE_RANGE[1] <= sh_prop <= _SHAPE_RANGE[2] || continue
         ll_prop = count_loglik(sh_prop); lp_prop = logpdf(prior_dist, sh_prop)
         if log(rand()) < (ll_prop - ll_cur) + (lp_prop - lp_cur) + (log(sh_prop) - log(sh))
             sh = sh_prop; ll_cur = ll_prop; lp_cur = lp_prop; n_acc += 1

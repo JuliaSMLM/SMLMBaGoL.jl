@@ -174,7 +174,8 @@ on average (`:exp` with 2.0 gives 2.33); `count_params.μ` is the average they h
 
 # Returns
 `SimulationResult` with `count_params = (μ=empirical_mean, shape=effective_shape)`.
-Use these directly in `run_bagol(; μ=sim.count_params.μ, shape=sim.count_params.shape)`.
+Use these directly in `run_bagol(; μ=sim.count_params.μ, shape=sim.count_params.shape)`. With
+`learn_distribution` on, `run_bagol` starts a shape above 50 (`:poisson` and `:fixed` give 1000) at 50.
 
 # Keywords
 - `mean_count=10.0`: mean localizations per emitter

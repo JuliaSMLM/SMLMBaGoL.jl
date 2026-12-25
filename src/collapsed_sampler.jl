@@ -116,7 +116,8 @@ Run the collapsed Gibbs sampler on a set of localizations.
 - `initial_assignments=nothing`: Optional initial assignment vector.
   If provided, the chain starts from this state instead of all-in-one.
   Used for diagnostics (transition matrix test, kernel verification).
-- `shape=2.0`: Initial Gamma shape for count distribution
+- `shape=2.0`: Initial Gamma shape for count distribution. A learned shape stays within 0.5 to
+  50, and a start outside is moved to the nearer end.
 - `learn_distribution=true`: Control count distribution learning.
   `true`=learn both μ and shape, `false`=fix both,
   `:mu`=learn μ only (fix shape), `:shape`=learn shape only (fix μ)
@@ -215,6 +216,7 @@ function run_collapsed_chain(
     end
     _learn_mu = learn_distribution === true || learn_distribution === :mu
     _learn_shape = learn_distribution === true || learn_distribution === :shape
+    _learn_shape && (shape = clamp(shape, _SHAPE_RANGE...))
     if rho !== nothing && rho <= 0.0
         throw(ArgumentError("rho must be positive when provided (got $rho)"))
     end
