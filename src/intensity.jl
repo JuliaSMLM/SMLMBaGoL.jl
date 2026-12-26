@@ -19,8 +19,8 @@ the mass of the kernel at θ inside the box (edge correction). The final lookup 
 `∫_box g = field_area(map)`.
 
 Fields: `logg` (ny × nx), grid origin `x0, y0`, one `spacing`, the normalization
-`box::UniformSpatialPrior`, `n_all` (localizations used to build the map), and kernel
-`bandwidth` (μm). Use [`field_area`](@ref) for the box area and [`exposure`](@ref) for
+`box::UniformSpatialPrior`, `n_all` (localizations used to build the map), kernel
+`bandwidth` (μm), and `log_max`, the largest value of `logg`, which bounds the lookup. Use [`field_area`](@ref) for the box area and [`exposure`](@ref) for
 a partition's localization share.
 """
 struct IntensityMap
@@ -31,6 +31,9 @@ struct IntensityMap
     box::UniformSpatialPrior
     n_all::Int
     bandwidth::Float64
+    log_max::Float64
+    IntensityMap(logg, x0, y0, spacing, box, n_all, bandwidth) =
+        new(logg, x0, y0, spacing, box, n_all, bandwidth, maximum(logg))
 end
 
 """Default pilot-intensity kernel bandwidth in μm."""
@@ -235,7 +238,7 @@ function _normalize_intensity(m::IntensityMap)
     I = intensity_integral(m, m.box.x_min, m.box.x_max, m.box.y_min, m.box.y_max)
     (isfinite(I) && I > 0) || error("intensity map has non-positive integral over its box")
     m.logg .+= log(field_area(m) / I)       # in place (the map is not yet shared)
-    return m
+    return IntensityMap(m.logg, m.x0, m.y0, m.spacing, m.box, m.n_all, m.bandwidth)
 end
 
 @inline function _bilinear_log(m::IntensityMap, x::Float64, y::Float64)

@@ -418,7 +418,34 @@ proposes from the spatial predictive and applies an MH correction for the DM
 factor. Under `allocation_model=:decoupled`, the correction is 1. Sole
 occupants are skipped to maintain $K$.
 
-**Code:** `gibbs_allocation_sweep!` in `src/collapsed_moves.jl`.
+**Clusters that are not weighed.** Most clusters are too far from a localization to take it. A cluster $k$ is left
+out when an upper bound on its weight is below $e^{-50}$ of the weight $w_{\text{ref}}$ of one cluster that is
+weighed, the one the localization was just taken from. With a flat position prior the predictive is a normal density,
+
+$$w_k = \mathcal N(\delta;\,0,\,S), \qquad S = \Sigma_l + \Lambda_k^{-1}, \qquad \delta = d_l - \hat\theta_k .$$
+
+$S \succeq \Sigma_l$ gives $|S| \ge |\Sigma_l|$, and the x-y part of $\delta$, of length $d$, gives
+$\delta^\top S^{-1}\delta \ge d^2/(s_l + s_k)$ for any $s_l$, $s_k$ no smaller than the largest variance of the x-y
+blocks of $\Sigma_l$ and $\Lambda_k^{-1}$. The code takes the largest sum of absolute values along a row, which is
+such a bound for unequal and correlated uncertainties too (Gershgorin). Under `:ipp` and `:locmix` the weight carries
+the ratio of prior densities $g(\hat\theta_{k \cup l})/g(\hat\theta_k) \le e^{h_k}$, with
+$h_k = \max\log g - \log g(\hat\theta_k)$; $h_k = 0$ under `:flat`. In $D$ dimensions, then,
+
+$$\log w_k \le -\tfrac D2\log 2\pi - \tfrac12\log|\Sigma_l| + h_k - \frac{d^2}{2(s_l+s_k)},$$
+
+and the cluster is left out when the right side is below $\log w_{\text{ref}} - 50$.
+
+**Why the target is unchanged.** At most 32767 clusters exist (labels are 16-bit), so those left out hold less than
+$32767\,e^{-50} = 6\times10^{-18}$ of the summed weight. That is below the rounding of the sum itself,
+$2^{-53} = 1.1\times10^{-16}$, so the draw is the draw over all clusters to within that rounding. The 50 is this
+requirement and not a tuned number: $53\log 2 + \log 32767 = 47.1$. The bound is a statement about the exact weights.
+For a localization whose covariance is almost singular the computed weights are themselves dominated by rounding, with or
+without the rule: at uncertainties of 10 nm, above a correlation of about $1 - 10^{-5}$ for a position of 50 μm, and
+earlier for larger positions or smaller uncertainties. When the reference explains the localization badly the bound
+moves out with it, up to weighing every cluster. Birth/death uses the same rule for the choice of a destination. Linear-motion and
+multi-cue clusters have no such bound here and are always weighed.
+
+**Code:** `gibbs_allocation_sweep!`, `_near_clusters!` and `_position_bound` in `src/collapsed_moves.jl`.
 
 ### 7.2 Split/Merge --- see [split-merge.md](split-merge.md)
 
@@ -474,8 +501,7 @@ $\Delta_{\text{count}}$ term of the K-moves). Using the per-cluster product ther
 inject a spurious $P_{\text{DM}}(\gamma{=}\alpha)$ factor (a shape-dependent bias,
 $\sim1.4$ nats measured). $\mu$ needs no such branch: it enters only the count model
 (the DM factor is $\mu$-independent). **Code:** the
-`allocation_model===:dm && gamma===nothing` branch in
-`_update_shape_collapsed`/`_update_shape_collapsed_global!`.
+`allocation_model===:dm && gamma===nothing` branch in `_update_shape_collapsed_global!`.
 
 **Hyperpriors:** $\mu \sim \text{Gamma}(2, 5)$, $\alpha \sim \text{Gamma}(2, 1)$.
 The bare `run_bagol` and `run_collapsed_chain` keywords `μ_prior_shape`, `μ_prior_scale`,
@@ -509,10 +535,9 @@ $\rho$ in the target, and the single-chain path (`run_collapsed_chain`) uses its
 area as the exposure. For `LocmixSpatial`,
 $\rho$ is not part of the target, and the diagnostics report `NaN` for it.
 
-**Code:** `_update_mu_collapsed_global!`, `_update_shape_collapsed_global!` (the
-$N$-step adaptive bursts the chain uses), `_update_rho_collapsed_global!`, and
-the single-step per-state `_update_mu_collapsed`/`_update_shape_collapsed` in
-`src/hierarchical.jl`.
+**Code:** `_update_mu_collapsed_global!`, `_update_shape_collapsed_global!` ($N$-step
+adaptive bursts in `run_bagol`, one step of fixed size in `run_collapsed_chain`) and
+`_update_rho_collapsed_global!` in `src/hierarchical.jl`.
 
 ---
 
@@ -520,9 +545,13 @@ the single-step per-state `_update_mu_collapsed`/`_update_shape_collapsed` in
 
 ### 8.1 Dahl consensus (preferred default)
 
-$$z_{\text{Dahl}} = \arg\min_t \sum_{i<j}\left(\mathbf{1}[z_i^t = z_j^t] - \text{PSM}_{ij}\right)^2$$
+$$z_{\text{Dahl}} = \arg\min_t \sum_{i<j}\left(\mathbf{1}[z_i^t = z_j^t] - \text{PSM}_{ij}\right)^2
+= \arg\min_t \sum_{i<j,\; z_i^t = z_j^t}\left(1 - 2\,\text{PSM}_{ij}\right),$$
 
-**Code:** `estimate_dahl(samples, locs, psm)` in `src/mapn.jl`.
+since the two sums differ by $\sum_{i<j}\text{PSM}_{ij}^2$, which is the same for every sample. The second runs over
+the pairs within clusters only. Samples closer than the rounding of the sums are ranked by the first.
+
+**Code:** `estimate_dahl(samples, locs, psm)`, `_closest_to_psm` in `src/mapn.jl`.
 
 ### 8.2 Overlap-Hungarian matching
 

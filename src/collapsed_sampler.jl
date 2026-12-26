@@ -28,24 +28,8 @@ function initialize_collapsed_state(locs::Vector{<:SMLMData.AbstractEmitter},
         cs = add_loc(cs, lp)
     end
 
-    assignments = fill(Int16(1), N)
-    clusters = [cs]
-    active = BitVector([true])
-    n_active = 1
-
-    max_K = max(N, 16)
-    _perm = collect(1:N)
-    _active_slots = Vector{Int}(undef, max_K)
-    _log_probs = Vector{Float64}(undef, max_K + 1)
-    _rollback_assignments = similar(assignments)
-    _rollback_clusters = similar(clusters)
-    _rollback_active = similar(active)
-
-    return CollapsedState(assignments, clusters, active, n_active, sp, am,
-                          use_poisson_k_prior,
-                          _loc_precs,
-                          _perm, _active_slots, _log_probs,
-                          _rollback_assignments, _rollback_clusters, _rollback_active)
+    return CollapsedState(fill(Int16(1), N), [cs], BitVector([true]), sp, am,
+                          use_poisson_k_prior, _loc_precs)
 end
 
 # Backward-compatible: accept UniformSpatialPrior → FlatSpatial
@@ -86,21 +70,8 @@ function initialize_from_assignments(assignments::AbstractVector{<:Integer},
             active[a] = true
         end
     end
-    n_active = count(active)
 
-    max_K = max(N, 16)
-    _perm = collect(1:N)
-    _active_slots = Vector{Int}(undef, max_K)
-    _log_probs = Vector{Float64}(undef, max_K + 1)
-    _rollback_assignments = similar(assign16)
-    _rollback_clusters = similar(clusters)
-    _rollback_active = similar(active)
-
-    return CollapsedState(assign16, clusters, active, n_active, sp, am,
-                          use_poisson_k_prior,
-                          _loc_precs,
-                          _perm, _active_slots, _log_probs,
-                          _rollback_assignments, _rollback_clusters, _rollback_active)
+    return CollapsedState(assign16, clusters, active, sp, am, use_poisson_k_prior, _loc_precs)
 end
 
 """
@@ -344,13 +315,15 @@ function run_collapsed_chain(
             end
         end
 
-        # Hierarchical updates
+        # Hierarchical updates: one step of the pooled walks, with a fixed step size of 0.3
         if iter % hierarchical_interval == 0
             if _learn_mu
-                μ = _update_mu_collapsed(state, μ, current_shape, config_nt)
+                μ, _ = _update_mu_collapsed_global!([state], μ, current_shape, config_nt, 0.3;
+                                                    n_steps=1)
             end
             if _learn_shape
-                current_shape = _update_shape_collapsed(state, μ, current_shape, config_nt)
+                current_shape, _ = _update_shape_collapsed_global!([state], μ, current_shape,
+                                                                   config_nt, 0.3; n_steps=1)
             end
             # Conjugate ρ update only when rho learning is enabled and the
             # target actually uses the Poisson(ρA) K prior.

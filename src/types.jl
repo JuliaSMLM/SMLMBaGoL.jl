@@ -45,6 +45,32 @@ end
 # ============================================================================
 
 """
+    _ClusterCache
+
+Workspace of the allocation sweep and of birth/death: one entry per active cluster in slot
+order, entry `i` for the cluster in slot `slots[i]`. A move fills what it uses when it starts
+and keeps it current while it runs. Nothing is carried from one move to the next, so code
+that changes a state's clusters directly cannot leave a stale entry behind.
+"""
+struct _ClusterCache
+    slots::Vector{Int}              # cluster slot of entry i
+    entry::Vector{Int}              # entry of a cluster slot (the inverse of `slots`)
+    log_ml::Vector{Float64}         # the cluster's `spatial_ml` (sweep only)
+    # Bounds that rule out far clusters, from `_position_bound`
+    x::Vector{Float64}              # posterior mean (μm)
+    y::Vector{Float64}
+    spread::Vector{Float64}         # at least the largest x-y variance of that position (μm²)
+    headroom::Vector{Float64}       # at least the gain in log prior density a localization can bring
+    # The clusters not ruled out for one localization, and their weights
+    near::Vector{Int}               # entries, ascending
+    log_ml_with::Vector{Float64}    # `spatial_ml` with the localization added (sweep only)
+    log_weight::Vector{Float64}     # log predictive of the localization
+    weight::Vector{Float64}         # the same divided by the largest, not logged
+end
+_ClusterCache() = _ClusterCache(Int[], Int[], (Float64[] for _ in 1:5)..., Int[],
+                                (Float64[] for _ in 1:3)...)
+
+"""
     CollapsedState
 
 MCMC state for the collapsed Gibbs sampler. Stores only assignments
@@ -52,8 +78,8 @@ MCMC state for the collapsed Gibbs sampler. Stores only assignments
 from ClusterStats sufficient statistics.
 
 Cluster slots are pre-allocated and reused via the `active` bitvector.
-Workspace buffers (`_perm`, `_active_slots`, `_log_probs`, `_rollback_*`)
-are pre-allocated for zero-allocation hot-path operation.
+The workspace buffers `_perm` and `_cache` are reused by the moves: a sweep allocates only when
+`_cache` has to grow, for the first time or for more clusters than before.
 """
 mutable struct CollapsedState{S<:AbstractSpatialModel, A<:AbstractAllocationModel, CS<:AbstractClusterStats, LP<:AbstractLocPrecision}
     assignments::Vector{Int16}      # assignments[i] = cluster label for loc i
@@ -67,14 +93,16 @@ mutable struct CollapsedState{S<:AbstractSpatialModel, A<:AbstractAllocationMode
     # Precomputed loc precisions (computed once, locs don't change)
     _loc_precs::Vector{LP}          # concrete LocPrecision{D,L}
 
-    # Workspace buffers (pre-allocated, reused across iterations)
+    # Workspace buffers (reused across iterations)
     _perm::Vector{Int}              # Permutation for Gibbs sweep
-    _active_slots::Vector{Int}      # Active cluster indices
-    _log_probs::Vector{Float64}     # Log probabilities for categorical
-    _rollback_assignments::Vector{Int16}  # Rollback buffer for MH moves
-    _rollback_clusters::Vector{CS}
-    _rollback_active::BitVector
+    _cache::_ClusterCache
 end
+
+# With an empty workspace and the active slots counted.
+CollapsedState(assignments, clusters, active, spatial, allocation, use_poisson_k_prior, loc_precs) =
+    CollapsedState(assignments, clusters, active, count(active), spatial, allocation,
+                   use_poisson_k_prior, loc_precs, collect(1:length(assignments)),
+                   _ClusterCache())
 
 """
     BaGoLResult

@@ -262,7 +262,8 @@ Correctness/mixing tools (see `docs/math_reference.md` and `src/diagnostics/`):
 ## IPP map and exposure
 
 `IntensityMap` stores `logg`, grid origin `x0, y0`, one `spacing`,
-`box::UniformSpatialPrior`, `n_all`, and `bandwidth` (μm). Build one shared map with
+`box::UniformSpatialPrior`, `n_all`, `bandwidth` (μm), and `log_max`, the largest value of
+`logg`. Build one shared map with
 `build_intensity_map(locs, box; bandwidth=0.2)`. Grids above `2^27` cells (1 GiB for
 the Float64 grid) throw an error naming the bandwidth and field; increase the
 bandwidth or reduce the field.

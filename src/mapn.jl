@@ -369,6 +369,28 @@ end
 # ============================================================================
 
 """
+    _stats_by_label(assignments, labels, loc_precs) -> Vector
+
+Sufficient statistics of the cluster with each of the sorted `labels`, in one pass over the
+localizations' precomputed precisions. Only additions in index order remain in the loop, so for
+the same precisions the sums do not depend on how the compiler arranges it.
+"""
+function _stats_by_label(assignments::Vector{Int16}, labels::Vector{Int16},
+                         loc_precs::Vector{<:LocPrecision})
+    offset = 1 - Int(first(labels))
+    index = zeros(Int, last(labels) + offset)        # of label l at l + offset
+    for (k, lab) in enumerate(labels)
+        index[lab + offset] = k
+    end
+    stats = fill(ClusterStats(), length(labels))
+    for i in eachindex(assignments)
+        k = index[assignments[i] + offset]
+        stats[k] = add_loc(stats[k], loc_precs[i])
+    end
+    return stats
+end
+
+"""
     estimate_mapn_overlap(samples, locs, dahl_assignments; min_overlap_frac=0.5)
         -> (Vector{Emitter2DFit}, Vector{Int})
 
@@ -401,6 +423,9 @@ function estimate_mapn_overlap(
     min_overlap_frac::Float64 = 0.5
 )
     isempty(samples) && error("No assignment samples")
+    N = length(locs)
+    all(z -> length(z) == N, samples) && length(dahl_assignments) == N || throw(DimensionMismatch(
+        "the template and every assignment sample must have one label for each of the $N localizations"))
 
     # Dahl K and labels
     dahl_labels = sort!(unique(dahl_assignments))
@@ -418,20 +443,8 @@ function estimate_mapn_overlap(
         return SMLMData.Emitter2DFit{Float64}[], posterior_k
     end
 
-    # Build Dahl ClusterStats and cluster sizes
-    N = length(locs)
-    dahl_cs = Dict{Int16, ClusterStats}()
-    dahl_cluster_sizes = zeros(Int, K_dahl)
-    for (ki, lab) in enumerate(dahl_labels)
-        cs = ClusterStats()
-        for i in eachindex(dahl_assignments)
-            if dahl_assignments[i] == lab
-                cs = add_loc(cs, locs[i])
-            end
-        end
-        dahl_cs[lab] = cs
-        dahl_cluster_sizes[ki] = Int(cs.n)
-    end
+    loc_precs = precompute_loc_precisions(locs)
+    dahl_cs = _stats_by_label(dahl_assignments, dahl_labels, loc_precs)
 
     # Filter to samples with K = K_dahl
     map_indices = findall(k -> k == K_dahl, ks)
@@ -456,30 +469,14 @@ function estimate_mapn_overlap(
         total_overlap < div(N, 2) && continue
         n_used += 1
 
-        # Build sample ClusterStats per cluster
-        sample_cs = Dict{Int16, ClusterStats}()
-        for lab in sample_labels
-            cs = ClusterStats()
-            for i in eachindex(s)
-                if s[i] == lab
-                    cs = add_loc(cs, locs[i])
-                end
-            end
-            sample_cs[lab] = cs
-        end
+        sample_cs = _stats_by_label(s, sample_labels, loc_precs)
 
         # Per-cluster overlap gate: only include well-matched clusters
         for (ki, j) in enumerate(assignment)
             j > length(sample_labels) && continue
-            # Check per-cluster overlap fraction
-            dahl_cluster_sizes[ki] == 0 && continue
-            overlap_frac = cluster_overlaps[ki] / dahl_cluster_sizes[ki]
+            overlap_frac = cluster_overlaps[ki] / Int(dahl_cs[ki].n)
             overlap_frac < min_overlap_frac && continue
-
-            slab = sample_labels[j]
-            if haskey(sample_cs, slab) && sample_cs[slab].n > 0
-                push!(matched_positions[ki], posterior_mean(sample_cs[slab]))
-            end
+            push!(matched_positions[ki], posterior_mean(sample_cs[j]))
         end
     end
 
@@ -490,10 +487,8 @@ function estimate_mapn_overlap(
 
     # Build emitters: mean positions, total variance = analytic + allocation
     result_emitters = SMLMData.Emitter2DFit{Float64}[]
-    for (ki, lab) in enumerate(dahl_labels)
+    for (ki, cs) in enumerate(dahl_cs)
         positions = matched_positions[ki]
-        cs = dahl_cs[lab]
-        cs.n == 0 && continue
 
         if isempty(positions)
             # No well-matched samples for this cluster, use Dahl directly
@@ -750,6 +745,58 @@ function _association_psm_distance(assignments::Vector{Int16}, psm::Matrix{Float
 end
 
 """
+    _closest_to_psm(samples, psm) -> Int
+
+Index of the sample with the smallest `_association_psm_distance`, the first of equals. Since
+
+    Σ_{i<j} (1[z_i == z_j] - C_ij)² = Σ_{i<j} C_ij² + Σ_{i<j, z_i == z_j} (1 - 2C_ij)
+
+and the first sum is the same for every sample, samples are compared by the second, over the
+pairs within clusters only. When two different groupings are closer than the rounding of these
+sums, the full distance decides, so the choice is always the one the full distance makes.
+"""
+function _closest_to_psm(samples::Vector{Vector{Int16}}, psm::Matrix{Float64})
+    n = size(psm, 1)
+    all(z -> length(z) == n, samples) || throw(DimensionMismatch(
+        "every assignment sample must have one label for each of the $n rows of the similarity matrix"))
+    # Each sum has at most M = n(n-1)/2 terms of size at most 1, hence a rounding error below
+    # M² eps(); four sums and their terms enter a comparison.
+    tol = 6 * eps() * (n * (n - 1) / 2)^2
+    # previous[j]: the last localization before j in the same cluster, 0 if none. It is the
+    # same for two label vectors exactly when they are the same grouping.
+    previous, best_previous = zeros(Int, n), zeros(Int, n)
+    latest = Int[]
+    best_idx, best = 1, Inf
+    for (t, z) in enumerate(samples)
+        lowest, highest = extrema(z; init = (Int16(0), Int16(0)))
+        offset = 1 - Int(lowest)                     # label l is at l + offset
+        resize!(latest, highest + offset)
+        fill!(latest, 0)
+        d = 0.0
+        @inbounds for j in eachindex(z)
+            i = latest[z[j] + offset]
+            previous[j] = i
+            latest[z[j] + offset] = j
+            while i != 0
+                d += 1 - 2 * psm[i, j]
+                i = previous[i]
+            end
+        end
+        closer = if abs(d - best) > tol
+            d < best
+        else
+            previous != best_previous && _association_psm_distance(z, psm) <
+                                         _association_psm_distance(samples[best_idx], psm)
+        end
+        if closer
+            best_idx, best = t, d
+            previous, best_previous = best_previous, previous
+        end
+    end
+    return best_idx
+end
+
+"""
     _emitters_from_assignments(assignments, locs) -> Vector{Emitter2DFit}
 
 Build emitters from a single assignment vector using ClusterStats posteriors.
@@ -834,18 +881,7 @@ function estimate_dahl(
         posterior_k[k + 1] += 1
     end
 
-    # Find sample closest to PSM
-    best_idx = 1
-    best_dist = Inf
-    for (t, s) in enumerate(samples)
-        d = _association_psm_distance(s, psm)
-        if d < best_dist
-            best_dist = d
-            best_idx = t
-        end
-    end
-
-    best_assignments = samples[best_idx]
+    best_assignments = samples[_closest_to_psm(samples, psm)]
     emitters = _emitters_from_assignments(best_assignments, locs)
     stability = _cluster_stability(best_assignments, psm)
     return emitters, posterior_k, stability, best_assignments
@@ -957,15 +993,7 @@ function estimate_vi_greedy(
     end
 
     # Get Dahl's partition as starting point
-    dahl_idx = 1
-    dahl_best = Inf
-    for (t, s) in enumerate(samples)
-        d = _association_psm_distance(s, psm)
-        if d < dahl_best
-            dahl_best = d
-            dahl_idx = t
-        end
-    end
+    dahl_idx = _closest_to_psm(samples, psm)
 
     best_partition = copy(samples[1])
     best_loss = Inf
