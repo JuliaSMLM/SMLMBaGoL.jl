@@ -74,7 +74,7 @@ BaGoL supports three spatial targets:
 - `spatial_model=:locmix` (default): no explicit prior on $K$; $K$ is regularized by the count model. Its per-emitter factor depends on how the field is partitioned (Section 4.1).
 - `spatial_model=:flat`: $K \sim \text{Poisson}(\rho A)$ with a flat spatial prior over area $A$.
 
-`:locmix` (default) normalizes its position prior per partition, so its output depends on the partitioning (dense fields, where precision-DBSCAN percolates into large partitions, are under-counted; measured on matched simulations). `:ipp` is partition-invariant and calibrated for dense fields, but under-splits isolated structures (rulers, origami, single-structure fields), where `:locmix` is the better choice.
+`:locmix` (default) normalizes its position prior per partition, so its output depends on the partitioning (dense fields, where precision-DBSCAN percolates into large partitions, are under-counted; measured on matched simulations). `:ipp` is partition-invariant and calibrated for dense fields, but can count a structure alone in its field high: up to 13% in simulated grids with spots 5σ apart, within 1% at 10σ. For close spots `:locmix` is the better choice.
 
 $$n_k \mid \mu, \alpha \stackrel{\text{iid}}{\sim} \text{NegBin}(\alpha,\; p), \quad p = \frac{\alpha}{\alpha+\mu}$$
 
@@ -130,7 +130,7 @@ the density), and there is no $K$ prior. The posterior of a field therefore depe
 is cut: isolated pairs grouped into larger chains resolve worse, and dense fields, where
 DBSCAN percolates into METIS chunks of hundreds of localizations, undercount. `:locmix`
 stays the default, with this dependence documented; `:ipp` is the partition-invariant option,
-which under-splits isolated structures (rulers, origami), where `:locmix` is the better choice.
+which can count a structure alone in its field high: up to 13% in simulated grids with spots 5σ apart, within 1% at 10σ. For close spots `:locmix` is the better choice.
 
 ### 4.2 Flat legacy target
 
@@ -287,8 +287,8 @@ Gaussian velocity), as for every `spatial_model`; this is logged once per run.
 
 **Known limits.** The per-emitter factor $\rho g$ is the density of independent emitters at the
 observed density: dense random fields are calibrated, but isolated designed structures
-(rulers, origami, sparse oligomers) resolve somewhat worse than under the default locmix
-model, and the flat Occam volume factor $-\tfrac12\log|\Lambda_k|$ still penalizes splitting
+(rulers, origami) can be counted high when their spots are about 5σ apart, more than under the
+default locmix model, and the flat Occam volume factor $-\tfrac12\log|\Lambda_k|$ still penalizes splitting
 co-located emitters. `spatial_model=:locmix` selects that default prior.
 
 **Diagnostics.** `IPPTarget(map)` returns a labeled target, including $-\log K!$,

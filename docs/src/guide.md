@@ -95,7 +95,7 @@ value throws an `ArgumentError`.
 
 | Option | Values (default first) | Meaning |
 |---|---|---|
-| `spatial_model` | `:locmix`, `:ipp`, `:flat` | The spatial prior on emitter positions: the localization-mixture prior (`:locmix`, the default; it normalizes its position prior per partition, so its output depends on the partitioning, and dense fields, where precision-DBSCAN percolates into large partitions, are under-counted), an inhomogeneous Poisson process (`:ipp`: a fixed pilot intensity map times a learned global density; partition-invariant and calibrated for dense fields, but it under-splits isolated structures such as rulers, origami and single-structure fields, where `:locmix` is the better choice), or a flat (uniform) prior (`:flat`). `intensity_bandwidth` (default `0.2` μm) sets the `:ipp` pilot-map bandwidth. |
+| `spatial_model` | `:locmix`, `:ipp`, `:flat` | The spatial prior on emitter positions: the localization-mixture prior (`:locmix`, the default; it normalizes its position prior per partition, so its output depends on the partitioning, and dense fields, where precision-DBSCAN percolates into large partitions, are under-counted), an inhomogeneous Poisson process (`:ipp`: a fixed pilot intensity map times a learned global density; partition-invariant and calibrated for dense fields, but it can count a structure alone in its field high: up to 13% in simulated grids with spots 5σ apart, within 1% at 10σ. For close spots `:locmix` is the better choice), or a flat (uniform) prior (`:flat`). `intensity_bandwidth` (default `0.2` μm) sets the `:ipp` pilot-map bandwidth. |
 | `allocation_model` | `:dm`, `:decoupled`, `:categorical` | The partition prior over localization-to-emitter assignments. `:dm` is the Dirichlet-Multinomial partition prior. |
 | `k_prior` | `:auto`, `:poisson`, `:none` | Gating of the emitter-count (`K`) prior. `:auto` uses the spatial model's default policy; `:poisson` is only valid with `spatial_model=:ipp` or `:flat` and throws otherwise. |
 
@@ -156,7 +156,8 @@ A quick checklist on the returned `diagnostics`:
 - **`final_μ`, `final_shape`** — the learned blink statistics. A surprisingly large `final_μ`
   usually signals under-splitting (too few emitters, each absorbing too many localizations).
 - **`se_adjust`** — when you used `:auto`, this is the `τ` that was applied; a large value
-  means the reported `σ` was badly underestimated (see [Uncertainty correction](#Uncertainty-correction)).
+  means the reported `σ` was badly underestimated. Exactly 8 nm, with a warning, means that the field was
+  too small to measure it (see [Uncertainty correction](#Uncertainty-correction)).
 
 ## Uncertainty correction
 
@@ -180,16 +181,17 @@ from `m(g_start) < g_start` at the first E-step (false if there is no evaluation
 When `m(g_start) ≥ g_start`, it warns with both values in nm, and `:auto` stops with an
 error that gives the refused estimate: from such a start, close molecules merged into one
 group cannot be told from a larger τ, and a larger start gives the merged molecules the same
-false value. With 10 pairs of localizations or fewer, where the search misses its start by chance,
-`:auto` warns and applies no correction instead. So `:auto` only ever applies a τ below 8 nm. Measure a larger one on isolated
-molecules (well apart, one spot each) and pass it as a numeric `se_adjust`.
+false value. In a field too small to tell, where the scatter of the localizations is within what their σ
+and an ordinary extra error give by chance, `:auto` warns and goes on with the start value, 8 nm. So `:auto` never applies more than
+8 nm. Measure a larger τ on isolated molecules (well apart, one spot each) and pass it as a numeric
+`se_adjust`.
 
 The automatic estimator is **isotropic** — it finds a single scalar `τ`, then reports and
 applies it as `(τx, τy)` with `τx = τy`. Its initial M-step grid is 0–14 nm and extends
 when the top qualifies, up to the numerical `tau_max_um` cap (default 50 nm).
 This evaluates the same right-biased KS rule over the range the data need.
 A result with `censored=true` has `converged=false`: `tau_hat_um` is a lower bound
-at the cap, not a root. `:auto` throws an `ErrorException` before applying a
+at the cap, not a root. `:auto` never applies a
 censored result: pass a numeric `se_adjust` (μm), or estimate τ on a subset with
 `estimate_se_adjust`. Uncensored estimates are still applied when unconverged,
 with a progress-line note. Direct finder results include `grid_top_um`,

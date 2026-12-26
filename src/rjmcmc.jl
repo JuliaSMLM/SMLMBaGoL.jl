@@ -119,42 +119,44 @@ function _maybe_apply_se_adjust(locs, metadata, se_adjust, force_se_adjust::Bool
     return inflated, tau_applied, msg
 end
 
-# The τ (μm) that se_adjust=:auto applies, or an error when the finder's own checks say the
-# result is not the estimate the method promises: censored at the cap (a lower bound), or a
-# start that was not above the root (the method's premise). In the second case close
-# structures merged into one group look like extra localization error, and the search climbs
-# to a self-consistent but false τ. No E-step with a pair to compare: nothing to estimate.
-# From a few pairs the search misses its start by chance: in simulated fields of one or a few
-# molecules, up to 20% of runs with 10 pairs or fewer and 0 to 5% with more. That is no sign of
-# merged molecules, so it does not stop the run; the value is not used either.
-const _FEW_PAIRS = 10
+# The τ (μm) that se_adjust=:auto applies, or an error. The search needs a start above its
+# root. It misses it (m(g_start) ≥ g_start, or no root below the cap) for one of two reasons:
+# - The scatter within the groups at the start is more than the reported σ and an extra error of
+#   5 nm give by chance. Then τ is about as large as the start or larger, or close molecules
+#   merged into one group look like extra error and the search climbed to a self-consistent but
+#   false τ. The two cannot be told apart, so the run stops.
+# - The scatter is chance: a few localizations with a large σ. In simulated fields of 1 to 16
+#   separate molecules this was up to 40% of the runs at σ = 15 nm. The data do not say what τ is,
+#   and the run goes on with the start, the largest τ the search covers. For separate molecules
+#   that gave the right count as often as the value found, and no correction left single
+#   molecules split in 30% of these fields; spots closer than about 3σ can come out as one.
+# No E-step with a pair to compare: nothing to estimate.
+const _SCATTER_BY_CHANCE = 0.001        # probability below which the scatter is not chance
 function _auto_se_adjust_from_finder(finder)
-    if (finder.censored || !finder.start_overmerged) && !isempty(finder.instr) &&
-            first(finder.instr).n_pairs <= _FEW_PAIRS
-        @warn "se_adjust=:auto: tau could not be estimated from $(first(finder.instr).n_pairs) pair(s) of localizations; no correction is applied. Measure the extra error on more data and pass it as a numeric se_adjust (μm)."
+    if isempty(finder.instr)
+        @warn "se_adjust=:auto: no group holds two localizations, so tau cannot be estimated; no correction is applied."
         return 0.0
+    end
+    finder.censored || !finder.start_overmerged || return finder.tau_hat_um
+    start = first(finder.instr)
+    g0 = round(start.g_nm; digits = 2)
+    if start.p_chance >= _SCATTER_BY_CHANCE
+        @warn "se_adjust=:auto: this field holds too little data to measure the extra localization error. The run goes on with $g0 nm, the start of the search, which may be too large: molecules closer than about three times the localization error can come out as one, and the uncertainties too large. Measure the extra error on more isolated molecules and pass it as a numeric se_adjust (μm), or 0.0 for none." probability_of_scatter_by_chance = round(start.p_chance; sigdigits = 2)
+        return start.g_nm / 1000
     end
     finder.censored && throw(ErrorException(
         "se_adjust=:auto finder found no self-consistent tau at or below " *
         "tau_max_um=$(finder.tau_max_um) μm (censored at the cap). " *
         "This signals over-merging or a model mismatch. " *
         "Pass a numeric se_adjust (μm), or estimate tau on a subset with estimate_se_adjust."))
-    if isempty(finder.path_um)
-        @warn "se_adjust=:auto: no group holds two localizations, so tau cannot be estimated; no correction is applied."
-        return 0.0
-    end
-    if !finder.start_overmerged
-        g0 = round(1000 * finder.path_um[1][1]; digits = 2)
-        τ = round(1000 * finder.tau_hat_um; digits = 2)
-        throw(ErrorException(
-            "se_adjust=:auto refused its own estimate of $τ nm: the search started at $g0 nm, " *
-            "which was not above the self-consistent tau, so the result cannot be told from " *
-            "molecules closer than the localization error being merged. A larger start does not " *
-            "settle it: merged close molecules give the same false value from above. Measure " *
-            "the extra error on isolated molecules (well apart, one spot each) and pass it as a " *
-            "numeric se_adjust (μm), or 0.0 for none."))
-    end
-    finder.tau_hat_um
+    τ = round(1000 * finder.tau_hat_um; digits = 2)
+    throw(ErrorException(
+        "se_adjust=:auto refused its own estimate of $τ nm: the search started at $g0 nm, " *
+        "which was not above the self-consistent tau, so the result cannot be told from " *
+        "molecules closer than the localization error being merged. A larger start does not " *
+        "settle it: merged close molecules give the same false value from above. Measure " *
+        "the extra error on isolated molecules (well apart, one spot each) and pass it as a " *
+        "numeric se_adjust (μm), or 0.0 for none."))
 end
 
 """
@@ -222,7 +224,7 @@ n_j ~ NegBin(shape, shape/(shape + μ)) localizations per emitter (mean μ), whe
   run's partitioning and model settings (not `n_iterations`/`burn_in`) and is not
   supported with `motion=:linear` (throws; pass a numeric `se_adjust`); with
   `keep_se_finder=true` they are recorded in `diagnostics.se_finder.bagol_kwargs`.
-  A censored finder result throws an `ErrorException` before applying τ: pass a
+  A censored finder result is never applied: pass a
   numeric `se_adjust` (μm), or estimate τ on a subset with `estimate_se_adjust`.
   An uncensored result is applied even if it did not converge, with a progress-line note.
   The finder assumes a start above the root: its default 8 nm suits τ below 8 nm.
@@ -230,10 +232,10 @@ n_j ~ NegBin(shape, shape/(shape + μ)) localizations per emitter (mean μ), whe
   its estimate numerically.
   When the first E-step has `m(g_start) ≥ g_start`, the start was not above the root and
   the run stops with an `ErrorException`: merged close molecules and a larger τ look the
-  same there. So `:auto` only ever applies a τ below its 8 nm start; measure a larger one on
-  isolated molecules and pass it as a number. When no group holds two localizations, or the
-  search fails either way on 10 pairs of localizations or fewer, no correction is applied (a
-  warning).
+  same there. Measure a τ of 8 nm or more on isolated molecules and pass it as a number. In a
+  field too small to tell (the scatter of the localizations is within what their σ give by
+  chance) the run warns and goes on with the start, 8 nm, so `:auto` never applies more than
+  that. When no group holds two localizations, no correction is applied (a warning).
 - `force_se_adjust=false`: Override the already-corrected guard (intentional double-count).
 
 # MCMC Arguments
@@ -271,8 +273,8 @@ n_j ~ NegBin(shape, shape/(shape + μ)) localizations per emitter (mean μ), whe
 - `spatial_model=:locmix`: `:locmix` (default; localization mixture, normalized per
   partition, so its target depends on how the field is partitioned and dense fields
   are under-counted),
-  `:ipp` (inhomogeneous Poisson process, calibrated for dense fields but under-splitting
-  isolated structures such as rulers and origami; emitters have
+  `:ipp` (inhomogeneous Poisson process, calibrated for dense fields but counting a
+  structure alone in its field high when its spots are about 5σ apart; emitters have
   intensity ρ·g(θ), g a fixed pilot intensity shape built once from all localizations at
   bandwidth `intensity_bandwidth`, ρ the global density learned as for `:flat`; the
   target is partition-invariant, docs/math_reference.md §4.6), or `:flat` (uniform)
@@ -566,7 +568,7 @@ function _run_bagol_collapsed(
     # Independent-error correction (standalone path). No-op when se_adjust=0 or
     # the SMLD is already σ-corrected upstream (apply-once guard).
     _se_md = hasproperty(smld, :metadata) ? smld.metadata : Dict{String,Any}()
-    # se_adjust=:auto → run the finder and use an uncensored τ̂; reject a censored cap.
+    # se_adjust=:auto → run the finder and use its τ̂, or what `_auto_se_adjust_from_finder` decides.
     # Skipped for an already σ-corrected SMLD (the finder requires raw σ), leaving τ=0.
     # se_finder: the full finder NamedTuple, retained only under :auto + keep_se_finder
     # (so plot_se_adjust can render it). nothing for explicit/zero τ or a σ-corrected SMLD.
@@ -599,7 +601,7 @@ function _run_bagol_collapsed(
             se_adjust = _auto_se_adjust_from_finder(_fres)
             keep_se_finder && (_se_finder = _fres)
             _finder_status = !_fres.converged ? "; not converged" : ""
-            _log_progress("  finder τ̂ = $(round(1000 * se_adjust, digits=2)) nm$(_finder_status); applying")
+            _log_progress("  se_adjust=:auto: $(round(1000 * se_adjust, digits=2)) nm$(_finder_status)")
         end
     end
     locs, _se_tau, _se_msg = _maybe_apply_se_adjust(locs, _se_md, se_adjust, force_se_adjust)

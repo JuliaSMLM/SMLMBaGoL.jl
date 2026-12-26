@@ -57,7 +57,7 @@ correct. This second assumption can be relaxed: where `σ` carries a uniform exc
 into each localization in quadrature (`σ² + τ²`) before grouping.
 The finder extends its initial 0–14 nm M-step grid as needed, up to the numerical
 `tau_max_um` cap (default 50 nm). A result with `censored=true` is a lower bound,
-not a converged root; `se_adjust=:auto` throws before applying a censored result.
+not a converged root; `se_adjust=:auto` never applies a censored result.
 
 The method requires `g_start_um` above the root. The unchanged 8 nm default suits
 τ below 8 nm. For larger τ, such as
@@ -65,8 +65,8 @@ The method requires `g_start_um` above the root. The unchanged 8 nm default suit
 the estimate as a numeric `se_adjust`. A start below the root can find a spurious,
 too-small τ; the finder warns and reports `start_overmerged=false` when its first
 M-step has `m(g_start) ≥ g_start`, and `se_adjust=:auto` then stops with an error instead of
-applying the value (with 10 pairs of localizations or fewer: a warning and no correction). It
-only ever applies a τ below 8 nm.
+applying the value. In a field too small to tell, it warns and goes on with 8 nm, the most it ever
+applies.
 
 ## Installation
 
@@ -134,8 +134,9 @@ precision-DBSCAN percolates into large partitions, are under-counted (measured o
 simulations). The new option `spatial_model = :ipp` is an inhomogeneous Poisson process:
 emitters have intensity ρ·g(θ), with the shape g a fixed pilot intensity map estimated once from
 all localizations (bandwidth `intensity_bandwidth`, default 0.2 μm) and ρ the learned global
-emitter density. It is partition-invariant (exactly, for separated groups under the default DM allocation with the Poisson K prior, fixed hyperparameters and no overlap copies) and calibrated for dense fields, but under-splits
-isolated structures (rulers, origami, single-structure fields), where `:locmix` is the better choice.
+emitter density. It is partition-invariant (exactly, for separated groups under the default DM allocation with the Poisson K prior, fixed hyperparameters and no overlap copies) and calibrated for dense fields, but can
+count a structure alone in its field (a ruler, an origami) high: up to 13% in simulated grids with
+spots 5σ apart, within 1% at 10σ. For close spots `:locmix` is the better choice.
 
 ## What you get back
 

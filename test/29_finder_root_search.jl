@@ -11,7 +11,10 @@ rootsearch_mstep_rb(d, s2, grid, ix; ks_noise = 0.01, interpolate = false) =
     # Synthetic finder results exercise the automatic-application policy without
     # a finder E-step or BaGoL run. A censored result must be rejected before its
     # tau_hat_um is even read.
-    many = [(; n_pairs = 11)]
+    # `start`: the first grouping, with a scatter that chance does not explain
+    # The later one, nearer the value found, does not decide.
+    start(p) = [(; g_nm = 8.0, n_pairs = 11, p_chance = p), (; g_nm = 9.0, n_pairs = 11, p_chance = 1 - p)]
+    many = start(1e-9)
     censored = (; censored = true, converged = false, tau_max_um = 0.05, instr = many)
     @test_throws ErrorException SMLMBaGoL._auto_se_adjust_from_finder(censored)
     @test_throws r"no self-consistent tau at or below tau_max_um=0\.05 μm \(censored at the cap\).*over-merging or a model mismatch.*numeric se_adjust \(μm\).*subset with estimate_se_adjust" SMLMBaGoL._auto_se_adjust_from_finder(censored)
@@ -28,10 +31,12 @@ rootsearch_mstep_rb(d, s2, grid, ix; ks_noise = 0.01, interpolate = false) =
     none = (; censored = false, converged = false, tau_hat_um = 0.008, tau_max_um = 0.05,
               start_overmerged = false, path_um = Tuple{Float64, Float64}[], instr = NamedTuple[])
     @test (@test_logs (:warn, r"cannot be estimated") SMLMBaGoL._auto_se_adjust_from_finder(none)) == 0.0
-    # With ten pairs or fewer the same two failures are chance: no stop, no correction, a word.
-    for failed in (merge(censored, (; start_overmerged = true)), below)
-        few = merge(failed, (; instr = [(; n_pairs = 10)]))
-        @test (@test_logs (:warn, r"from 10 pair\(s\).*no correction is applied") SMLMBaGoL._auto_se_adjust_from_finder(few)) == 0.0
+    # When the scatter is chance, the same two failures say nothing about tau: the run goes on
+    # with the start of the search, neither the value found nor the cap.
+    for failed in (merge(censored, (; start_overmerged = true, tau_hat_um = 0.05)), below)
+        chance = merge(failed, (; instr = start(0.002)))
+        @test (@test_logs (:warn, r"too little data.*goes on with 8\.0 nm") SMLMBaGoL._auto_se_adjust_from_finder(chance)) == 0.008
+        @test_throws ErrorException SMLMBaGoL._auto_se_adjust_from_finder(merge(failed, (; instr = start(0.0005))))
     end
 end
 

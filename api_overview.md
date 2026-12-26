@@ -38,7 +38,7 @@ n_iterations = 4000
 burn_in = 2000
 sync_interval = 100         # iterations between global hierarchical μ/shape/ρ updates
 allocation_model = :dm      # :dm (Dirichlet-Multinomial) | :decoupled | :categorical
-spatial_model = :locmix     # :locmix (default; per-partition normalization) | :ipp (inhomogeneous Poisson process, partition-invariant, under-splits isolated structures) | :flat
+spatial_model = :locmix     # :locmix (default; per-partition normalization) | :ipp (inhomogeneous Poisson process, partition-invariant, can count a structure alone in its field high when its spots are about 5σ apart) | :flat
 intensity_bandwidth = 0.2   # kernel bandwidth h (μm) of the :ipp pilot intensity map
 k_prior = :auto             # :auto | :poisson (valid with :ipp and :flat) | :none
 n_restricted_scans = 5      # Jain-Neal restricted Gibbs scans for split/merge
@@ -110,14 +110,15 @@ The method requires `g_start_um` above the root. Its unchanged default `0.008`
 pass the estimate as a numeric `se_adjust`. Starting below the root can find a
 spurious, too-small τ. `start_overmerged` is `m(g_start) < g_start` at the first
 E-step and false without an evaluation; `m(g_start) ≥ g_start` emits a warning.
-`:auto` throws an `ErrorException` when that field is false, and applies no correction
-(with a warning) when no group holds two localizations.
+`:auto` throws an `ErrorException` when that field is false, except in a field whose scatter
+is within what σ gives by chance: there it warns and applies the start value, 8 nm. It applies no
+correction (with a warning) when no group holds two localizations.
 
 The result includes `tau_hat_um`, `converged`, `censored`, `start_overmerged`,
 `grid_top_um`, `tau_max_um`, and `n_boot_censored` (bootstrap replicates censored
 at the cap), alongside the CI,
 search path and optional diagnostics. A censored `tau_hat_um` is a lower bound at
-the cap, not a root, and `converged=false`. `:auto` throws an `ErrorException` for a
+the cap, not a root, and `converged=false`. `:auto` never applies a
 censored result: pass a numeric `se_adjust` (μm), or estimate τ on a subset with
 `estimate_se_adjust`. Uncensored estimates are still applied when unconverged,
 with a progress-line note.

@@ -77,20 +77,65 @@ end
     @test isnan(h.ci_lo_um)
 end
 
-@testset "a few localizations do not stop the default configuration" begin
-    # One molecule seen twice: 7 of these 40 runs stopped with an error
-    cfg = BaGoLConfig(n_iterations = 300, burn_in = 150, verbose = false, posterior_pixel_size = 0.0)
-    refused = 0
-    for seed in 1:40
-        smld = small_field(seed, 1, 0.1)
-        two = SMLMData.BasicSMLD(smld.emitters[1:2], smld.camera, 10, 1)
-        logger = TestLogger(min_level = Logging.Warn)
-        result, d = with_logger(() -> run_bagol(two, cfg), logger)
-        @test 1 <= length(result.emitters) <= 2
-        if any(l -> occursin("could not be estimated from 1 pair", l.message), logger.logs)
-            refused += 1
-            @test d.se_adjust === nothing
-        end
+"""`n` localizations of one molecule at each site, σ right up to an extra error τ, unequal σ."""
+function right_field(seed, sites, n, σ; τ = 0.0, photons = 1000.0)
+    Random.seed!(seed)
+    truth = [E2(x, y, photons / (0.7 + 0.6rand())^2, 0.0, 0.0, 0.0, 0.0, 0.0; frame = f, track_id = i)
+             for (i, (x, y)) in enumerate(sites) for f in 1:n]
+    smld = SMLMData.BasicSMLD(truth, SMLMData.IdealCamera(1:64, 1:64, 0.1), n, 1)
+    seen = SMLMSim.apply_noise(smld, σ * sqrt(photons))
+    τ == 0 && return seen
+    more = [E2(e.x, e.y, photons, 0.0, 0.0, 0.0, 0.0, 0.0; frame = e.frame, track_id = e.track_id)
+            for e in seen.emitters]
+    moved = SMLMSim.apply_noise(SMLMData.BasicSMLD(more, smld.camera, n, 1), τ * sqrt(photons))
+    both = [E2(m.x, m.y, e.photons, 0.0, e.σ_x, e.σ_y, 0.0, 0.0; frame = e.frame, track_id = e.track_id)
+            for (m, e) in zip(moved.emitters, seen.emitters)]
+    return SMLMData.BasicSMLD(both, smld.camera, n, 1)
+end
+
+@testset "probability of the scatter within the groups by chance" begin
+    # Two localizations: the squared distance over the summed variances is chi-square with 2
+    # degrees of freedom per axis pair, P = exp(-d²/2) for d in units of the pair's σ.
+    pair = [E2(3.0, 5.0, 1.0, 0.0, 0.003, 0.003, 0.0, 0.0), E2(3.01, 5.0, 1.0, 0.0, 0.004, 0.004, 0.0, 0.0)]
+    @test B._chance_of_scatter(pair, [[1, 2]]; extra = 0.0) ≈ exp(-(0.01 / 0.005)^2 / 2)
+    # An extra error adds to each variance, and 5 nm is allowed for
+    @test B._chance_of_scatter(pair, [[1, 2]]; extra = 0.002) ≈ exp(-0.01^2 / (0.005^2 + 2 * 0.002^2) / 2)
+    @test B._chance_of_scatter(pair, [[1, 2]]) == B._chance_of_scatter(pair, [[1, 2]]; extra = 0.005)
+    # Correlated σ: the full covariance counts, not the axes alone
+    C = [9.0e-6 6.0e-6; 6.0e-6 1.6e-5]; u = [0.004, -0.007]
+    bent = [E2(1.0, 1.0, 1.0, 0.0, 0.003, 0.004, 0.0, 0.0; σ_xy = 6.0e-6),
+            E2(1.0 + u[1], 1.0 + u[2], 1.0, 0.0, 0.003, 0.004, 0.0, 0.0; σ_xy = 6.0e-6)]
+    @test B._chance_of_scatter(bent, [[1, 2]]; extra = 0.0) ≈ exp(-(u' * ((2C) \ u)) / 2)
+    @test B._chance_of_scatter(pair, [[1], [2]]) == 1.0
+    # Right groups and a true extra error of 5 nm: every probability is equally likely
+    p = map(1:2000) do seed
+        smld = right_field(seed, [(5.0, 5.0), (6.0, 6.0)], 4, 0.01; τ = 0.005)
+        B._chance_of_scatter(smld.emitters, [collect(1:4), collect(5:8)])
     end
-    @test refused > 0
+    @test maximum(abs.(sort(p) .- ((1:2000) .- 0.5) ./ 2000)) < 1.95 / sqrt(2000)     # 0.1% level
+end
+
+@testset "a small field does not stop the default configuration by chance" begin
+    # σ is right, or misses an extra error of 4 or 5 nm. The search misses its 8 nm start by
+    # chance in many of these runs; they stopped with an error (more than 10 pairs) or went on
+    # without a correction, which left molecules split.
+    cfg = BaGoLConfig(n_iterations = 300, burn_in = 150, verbose = false, posterior_pixel_size = 0.0)
+    fields = [seed -> right_field(seed, [(1.0, 1.0)], 6, 0.015),
+              seed -> right_field(seed, [(1.0, 1.0), (1.4, 1.0)], 10, 0.015),
+              seed -> right_field(seed, [(1.0, 1.0)], 2, 0.005; τ = 0.004),
+              seed -> right_field(seed, [(1.0, 1.0)], 5, 0.003; τ = 0.005)]
+    for (make, truth) in zip(fields, (1, 2, 1, 1))
+        missed = right = 0
+        for seed in 1:20
+            logger = TestLogger(min_level = Logging.Warn)
+            result, d = with_logger(() -> run_bagol(make(seed), cfg), logger)
+            right += length(result.emitters) == truth
+            if any(l -> occursin("too little data to measure", l.message), logger.logs)
+                missed += 1
+                @test d.se_adjust == (0.008, 0.008)
+            end
+        end
+        @test missed > 0
+        @test right >= 18
+    end
 end

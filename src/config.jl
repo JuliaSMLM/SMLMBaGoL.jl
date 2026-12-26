@@ -48,8 +48,8 @@ not config fields.
   partition, so its output depends on the partitioning: dense fields are under-counted),
   `:ipp`
   (inhomogeneous Poisson process with a fixed pilot intensity g and global density ρ;
-  partition-invariant, calibrated for dense fields, but under-splits isolated structures
-  such as rulers and origami), or `:flat` (uniform)
+  partition-invariant, calibrated for dense fields, but can count a structure alone in
+  its field high when its spots are about 5σ apart), or `:flat` (uniform)
 - `intensity_bandwidth=0.2`: Kernel bandwidth h (μm) of the `:ipp` pilot intensity g
 - `k_prior=:auto`: K-prior gating. `:auto` uses spatial-model default
   (Poisson(ρA) under `:ipp` and `:flat`, none under `:locmix`); `:poisson` always
@@ -73,7 +73,8 @@ not config fields.
 - `se_adjust=:auto`: Deliberately differs from the bare keyword default `0.0`, so
   bare and test calls do not run the finder. `:auto` runs the finder
   (`estimate_se_adjust`) and uses τ̂ (skipped if the SMLD is already σ-corrected). It applies
-  only a τ below the finder's 8 nm start and stops with an error otherwise.
+  only a τ up to the finder's 8 nm start: it stops with an error when the extra error is
+  larger, and warns and uses 8 nm when the field is too small to tell.
   The finder's internal BaGoL E-steps use
   this config's partitioning and model settings; `n_iterations`/`burn_in` stay the
   finder's own. `:auto` is not supported with `motion=:linear` (throws; give a numeric

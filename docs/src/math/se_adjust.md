@@ -70,8 +70,20 @@ self-consistent at a too-small τ. The result reports `start_overmerged=true`
 only when the first E-step has `m(g_start) < g_start` (false without an evaluation).
 When `m(g_start) ≥ g_start`, the finder warns with both values in nm and advises
 a start above the expected τ. `run_bagol(se_adjust=:auto)` stops with an error when
-`start_overmerged=false`, because merged close molecules and a larger τ look the same there;
-with 10 pairs of localizations or fewer it warns and applies no correction.
+`start_overmerged=false`, because merged close molecules and a larger τ look the same there.
+
+A start can also be missed by chance, when a field holds few localizations and σ is large. `run_bagol`
+tells the two apart by the scatter within the groups of the first E-step. If every group is one molecule
+and the reported σ miss an extra error of 5 nm, the squared distances to the group means in units of
+``\sqrt{\sigma^2 + (5\,\mathrm{nm})^2}`` follow a chi-square distribution with ``\sum_j 2(n_j - 1)`` degrees of
+freedom, for groups of ``n_j`` localizations. When a scatter as large as the one seen has a probability of
+0.001 or more, the run warns and goes on with the start value, 8 nm.
+
+In simulated fields of 1 to 16 separate molecules with 3 to 10 localizations each and σ of 3 to 15 nm (720
+fields for each extra error), none stopped with an extra error of 0 or 4 nm, 1 with 5 nm, 3 with 6 nm and 24
+with 7 nm. Fields of 1 to 16 hexamers 25 nm wide, whose spots merge, missed the start in 669 of 720; 564
+stopped, and 105 went on with the warning, nearly all of them at σ of 10 nm or more.
+
 For a larger start, call `estimate_se_adjust` directly and pass its estimate as
 a numeric `se_adjust` to `run_bagol`.
 
@@ -119,8 +131,8 @@ isotropic localization precision.
 
 after which the corrected ``\sigma'`` propagates into every precision ``\Lambda_i`` of the
 [collapsed representation](collapsed.md). Set `se_adjust=:auto` to run the finder and apply
-its result, or pass a known number directly. `:auto` throws an `ErrorException`
-before applying a censored result, since the cap is a lower bound that could
+its result, or pass a known number directly. `:auto` never applies
+a censored result, since the cap is a lower bound that could
 over-merge the field. Pass a numeric `se_adjust` (μm), or estimate τ on a subset
 with `estimate_se_adjust`. Uncensored estimates are still applied when unconverged,
 with a progress-line note. The correction

@@ -125,6 +125,30 @@ function _data_loglik(em, groups, g_nm)
     ll
 end
 
+# How likely a scatter within the groups at least as large as the one seen is by chance, if
+# every group is one molecule and the reported σ miss an extra error of `extra` (μm): the
+# squared distances to the group means in units of the whole error (full covariance) then
+# follow a chi-square distribution with 2(n − 1) degrees of freedom for a group of n. 1 when no
+# group holds two localizations.
+const _USUAL_EXTRA_UM = 0.005     # well below the 8 nm start; with 0 small fields that do have 5 to 7 nm stopped
+function _chance_of_scatter(em, groups; extra = _USUAL_EXTRA_UM)
+    χ2 = 0.0; dof = 0
+    for ks in groups
+        length(ks) < 2 && continue
+        e1 = em[ks[1]]
+        Λ = zero(SMatrix{2, 2, Float64, 4}); η = zero(SVector{2, Float64}); q = 0.0
+        for i in ks
+            e = em[i]; c = get_cov_xy(e)
+            P = inv(SMatrix{2, 2, Float64, 4}(e.σ_x^2 + extra^2, c, c, e.σ_y^2 + extra^2))
+            u = SVector{2, Float64}(e.x - e1.x, e.y - e1.y)     # from a member, not from zero
+            Λ += P; η += P * u; q += u' * P * u
+        end
+        χ2 += q - η' * (Λ \ η)
+        dof += 2 * (length(ks) - 1)
+    end
+    dof == 0 ? 1.0 : ccdf(Chisq(dof), max(χ2, 0.0))
+end
+
 # E-step: group at τ (nm) with BaGoL, return within-group UNSCALED distances
 # d (nm), pair variance s2 = σ_a² + σ_b² (nm²), and pair-midpoint positions (μm)
 # for the spatial-block bootstrap. `se_adjust` is force-applied so a candidate τ
@@ -142,14 +166,14 @@ function _group_distances(smld, tau_nm; n_iterations, burn_in, grouping, bagol_k
                            posterior_pixel_size = 0.0, verbose = false,
                            _dahl_out = dref, bagol_kwargs...)
         n_emit = length(res.emitters)
-        n_emit == 0 && return (Float64[], Float64[], NTuple{2, Float64}[], 0, NaN)
+        n_emit == 0 && return (Float64[], Float64[], NTuple{2, Float64}[], 0, NaN, 1.0)
         groups = _dahl_label_groups(dref[])
     else
         res, _ = run_bagol(smld; se_adjust = (t, t), force_se_adjust = true,
                            n_iterations = n_iterations, burn_in = burn_in,
                            posterior_pixel_size = 0.0, verbose = false, bagol_kwargs...)
         n_emit = length(res.emitters)
-        n_emit == 0 && return (Float64[], Float64[], NTuple{2, Float64}[], 0, NaN)
+        n_emit == 0 && return (Float64[], Float64[], NTuple{2, Float64}[], 0, NaN, 1.0)
         groups = _assign_groups(em, res.emitters, grouping)
     end
     d = Float64[]; s2 = Float64[]; pos = NTuple{2, Float64}[]
@@ -163,7 +187,7 @@ function _group_distances(smld, tau_nm; n_iterations, burn_in, grouping, bagol_k
         end
     end
     ll = _data_loglik(em, groups, tau_nm)
-    d, s2, pos, n_emit, ll
+    d, s2, pos, n_emit, ll, _chance_of_scatter(em, groups)
 end
 
 # KS of the scaled-distance distribution against Rayleigh(1), at assumed τ (nm),
@@ -794,7 +818,7 @@ function estimate_se_adjust(smld::SMLMData.SMLD;
     # E-step + M-step at g. Interpolating the KS threshold crossing removes grid
     # quantization; grouping changes and E-step noise still affect continuity of m(g).
     function evalm(g)
-        local d, s2, pos, n_emit, loglik
+        local d, s2, pos, n_emit, loglik, p_chance
         if _ng !== nothing && g > graph_ceiling_nm
             graph_ceiling_nm = min(cap_nm, max(2graph_ceiling_nm, g))
             # Free the old graph before building the larger one, so the two never coexist.
@@ -805,7 +829,7 @@ function estimate_se_adjust(smld::SMLMData.SMLD;
                 partition_sigma; graph_max_gb = graph_budget, graph_est_gb = graph_est)
             bagol_kwargs = (; bagol_kwargs..., neighbor_graph = _ng)
         end
-        d, s2, pos, n_emit, loglik = _group_distances(smld, g; n_iterations, burn_in, grouping, bagol_kwargs)
+        d, s2, pos, n_emit, loglik, p_chance = _group_distances(smld, g; n_iterations, burn_in, grouping, bagol_kwargs)
         n_bagol[] += 1
         isempty(d) && return nothing
         step = _mstep_rb_ext(d, s2, grid, eachindex(d); ks_noise, cap_nm)
@@ -825,7 +849,7 @@ function estimate_se_adjust(smld::SMLMData.SMLD;
         # is recomputable; the penalty constant shifts the peak, so confirm with the
         # proper ClusterStats marginal. (smlmclustering 2026-06-20.)
         bic = -2 * loglik + 2 * n_emit * log(length(smld.emitters))
-        push!(instr, (; g_nm = g, m_nm = m, n_pairs = length(d), n_emit, loglik, bic,
+        push!(instr, (; g_nm = g, m_nm = m, n_pairs = length(d), n_emit, p_chance, loglik, bic,
                       ks_full = _ks_rayleigh1(d, s2, g, ix),
                       ks_tail = _ks_rayleigh1_tail(d, s2, g, ix),
                       r_tail  = _r_tail(d, s2, g, ix)))
