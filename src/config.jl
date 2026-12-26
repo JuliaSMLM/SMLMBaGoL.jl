@@ -14,7 +14,8 @@ not config fields.
 
 # Count Model
 - `μ=10.0`: Mean localizations per emitter. The keyword entry point's `μ=nothing`
-  uses `μ_prior_shape * μ_prior_scale`, also 10.0 with the default hyperpriors.
+  uses `μ_prior_shape * μ_prior_scale`, also 10.0 with the default hyperpriors. A learned μ
+  stays within 1 to 500, and a start outside is moved to the nearer end.
 - `shape=2.0`: Gamma shape (1=exponential/dSTORM, >1=peaked/DNA-PAINT)
 - `learn_distribution=true`: Learn count params. `true`=both, `false`=fix both,
   `:mu`=learn μ only, `:shape`=learn shape only

@@ -193,7 +193,8 @@ collapsed Gibbs MCMC on each partition with global hierarchical updates.
 # Count Model
 n_j ~ NegBin(shape, shape/(shape + μ)) localizations per emitter (mean μ), where:
 - `μ=nothing`: Mean locs per emitter; starts at `μ_prior_shape * μ_prior_scale`
-  (10.0 with default hyperpriors, matching `BaGoLConfig().μ`).
+  (10.0 with default hyperpriors, matching `BaGoLConfig().μ`). A learned μ stays within 1 to
+  500, and a start outside is moved to the nearer end.
 - shape = 1: geometric (dSTORM), shape > 1: peaked (DNA-PAINT)
 
 # Partitioning Arguments
@@ -832,6 +833,7 @@ function _run_bagol_collapsed(
     # Global μ, shape, ρ (shared across partitions)
     # Direct μ kwarg takes precedence over hyperprior product
     μ = μ !== nothing ? Float64(μ) : μ_prior_shape * μ_prior_scale
+    _learn_mu && (μ = clamp(μ, _MU_RANGE...))
     current_shape = shape
 
     # Per-partition areas (for conjugate ρ update)

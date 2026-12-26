@@ -4,8 +4,9 @@
 #   - μ = mean locs per emitter
 #   - shape = Gamma shape (1=exponential, higher=peaked)
 
-# Range of a learned shape. The walk refuses every step that ends outside it, so from a start
-# far outside it would never move: such a start is moved to the nearer end.
+# Ranges of a learned mean and shape. The walk refuses every step that ends outside, so from a
+# start far outside it would never move: such a start is moved to the nearer end.
+const _MU_RANGE = (1.0, 500.0)
 const _SHAPE_RANGE = (0.5, 50.0)
 
 """
@@ -199,7 +200,7 @@ function _update_mu_collapsed_global!(states::AbstractVector{<:CollapsedState},
                                       n_steps::Int=50, adapt::Bool=false)
     counts = _cluster_sizes(states, cluster_masks)
     isempty(counts) && return (μ_current, scale)
-    return _hyper_walk(m -> _sizes_loglik(counts, shape, m), μ_current, 1.0, 500.0,
+    return _hyper_walk(m -> _sizes_loglik(counts, shape, m), μ_current, _MU_RANGE...,
                        Gamma(config.μ_prior_shape, config.μ_prior_scale), scale; n_steps, adapt)
 end
 

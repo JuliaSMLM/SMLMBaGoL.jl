@@ -266,6 +266,7 @@ function run_collapsed_chain(
     end
 
     μ = μ_prior_shape * μ_prior_scale  # Initial μ from prior mean
+    _learn_mu && (μ = clamp(μ, _MU_RANGE...))
     current_shape = shape
     A = spatial_area(state.spatial)
     use_data_start = use_poisson_k_prior && _data_scaled_rho_start(state.spatial)

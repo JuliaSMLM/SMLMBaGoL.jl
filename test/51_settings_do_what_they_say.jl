@@ -29,6 +29,21 @@ const SHORT = (; n_iterations = 200, burn_in = 100)
     @test chain.shape <= 50
 end
 
+@testset "a learned mean starts where it can move" begin
+    Random.seed!(10)
+    sim = simulate_nmer_grid(n_per_cluster = 1, cluster_diameter = 0.001, grid_nx = 6, grid_ny = 6,
+                             grid_spacing = 0.3, mean_count = 10.0)
+    kw = (; n_iterations = 1000, burn_in = 500, posterior_pixel_size = 0.0)
+    for μ in (0.1, 5000.0)
+        _, d = run_bagol(sim.smld; μ, kw...)
+        @test 5 < d.final_μ < 20
+        _, d = run_bagol(sim.smld; μ, learn_distribution = :shape, kw...)
+        @test d.final_μ == μ                            # a fixed mean is taken as given
+    end
+    chain = run_collapsed_chain(sim.smld.emitters[1:20]; μ_prior_scale = 2500.0, n_iterations = 500, burn_in = 100)
+    @test chain.μ <= 500
+end
+
 @testset "a corrected data set is marked, and corrected once" begin
     cam = SMLMData.IdealCamera(1:32, 1:32, 0.1)
     raw = SMLMData.BasicSMLD([E2(1.0, 1.0 + 0.01i, 1000.0, 0.0, 0.003, 0.003, 0.0, 0.0) for i in 0:1],
