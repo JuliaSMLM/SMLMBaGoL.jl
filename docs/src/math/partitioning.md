@@ -35,27 +35,58 @@ BaGoL run; the partitioning follows the data's natural gaps.*
 
 ## METIS splitting of oversized partitions
 
-Any partition above `max_partition_size` (default 1000) is divided by **METIS** ``k``-way
+Any partition above `max_partition_size` (default 1000; raise it with many localizations per emitter, see the [guide](../guide.md)) is divided by **METIS** ``k``-way
 partitioning on a precision-weighted ``k``-nearest-neighbor affinity graph, keeping every
-MCMC run bounded in size without cutting through dense regions.
+MCMC run bounded in size without cutting through dense regions. A partition no wider than about
+one emitter is not cut: every piece would hold the same emitter.
 
 ## Boundary deduplication
 
-Splitting can place one true emitter on a partition seam, producing a duplicate on each
-side. [`run_bagol`](@ref) repairs this: emitters near a shared boundary are matched across
-each partition pair by **Hungarian assignment on Euclidean distance**, and a matched pair is
-merged only when it passes a ``2\sigma`` gate
+Each piece of a cut partition also holds **copies** of its neighbors' localizations within
+`partition_sigma` × the median ``\sigma`` of its own, so both pieces see an emitter on their cut
+whole or nearly so, and both estimate it. A piece reports the emitters most of whose localizations
+are its own. The two estimates differ a little, so near a cut this rule can report an
+emitter twice, or leave it to the other piece on both sides. [`run_bagol`](@ref) repairs both where
+it can tell. A few extra emitters remain, where the two pieces group the same localizations
+differently: in simulated grids of 225 emitters cut into five pieces, 1 to 4 more were returned than
+there are, and none in the same grids left whole.
+
+Localizations within `partition_sigma` × the median ``\sigma`` of another piece, or of the
+bounding box of an uncut partition, are flagged, and the estimates near them are compared across
+each pair of partitions. Two estimates are of the same emitter when they pass a ``2\sigma`` gate
 
 ```math
-\lVert \mathbf{p}_i - \mathbf{p}_j \rVert < 2\sqrt{\sigma_{x,i}^2 + \sigma_{y,i}^2 + \sigma_{x,j}^2 + \sigma_{y,j}^2}.
+\lVert \mathbf{p}_i - \mathbf{p}_j \rVert < 2\sqrt{\sigma_{x,i}^2 + \sigma_{y,i}^2 + \sigma_{x,j}^2 + \sigma_{y,j}^2}
 ```
 
-Merged positions use determinant-precision weights and the photons are summed.
+and, of the localizations in either estimate that both pieces hold, **more than half are in both
+estimates**. The gate alone would also join two emitters that lie closer than about
+``4\sigma/\sqrt{n}``, one on each side of the cut, although both pieces have told them apart.
+Where the two hold none of these localizations in common (`overlap = 0.0`, or partitions that were
+never cut) there is nothing to compare, and the gate decides, up to a distance of `partition_sigma`
+× the median ``\sigma``. **Hungarian assignment** on the distance in units
+of the gate pairs the estimates one to one.
+
+An emitter that both pieces report, or that both have found and neither reports, is computed once
+more from the union of the localizations of its estimates, each counted once: with
+``U = S_i \cup S_j``,
+
+```math
+\Lambda = \sum_{l \in U} \Sigma_l^{-1}, \qquad
+\hat{\mathbf{p}} = \Lambda^{-1} \sum_{l \in U} \Sigma_l^{-1} \mathbf{x}_l, \qquad
+\Sigma = \Lambda^{-1}, \qquad n = |U| .
+```
+
+One that neither reports is returned only if most of its localizations are in no reported emitter.
+An emitter that one piece reports keeps that piece's estimate. The count per iteration, the
+posterior image and the learned ``\mu`` and shape do not use this merge: the first two weigh each
+cluster by the share of its localizations that are core in its piece, and the third leaves out
+clusters that hold copies.
 
 ![Boundary deduplication across partitions](../assets/partition_dedup.png)
 
 *Two adjacent partitions sharing an overlap band; a true emitter detected in both is matched
-by Hungarian assignment within a ``2\sigma`` gate and merged into one.*
+and merged into one.*
 
 ## Synchronization
 

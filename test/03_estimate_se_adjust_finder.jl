@@ -102,7 +102,7 @@ end
     @test below.n_bagol == 1
 end
 
-# Reference kernels and serial resampling from before the memory changes (the right-biased
+# Plain kernels and serial resampling, without the package's reused buffers (the right-biased
 # pick ignores nonfinite KS points; the extending M-step grows its grid while the top
 # qualifies).
 function reference_ks(d, s2, tau_nm, idxs)
@@ -110,7 +110,8 @@ function reference_ks(d, s2, tau_nm, idxs)
     t2 = tau_nm^2
     z = sort!([d[k] / sqrt(s2[k] + 2t2) for k in idxs])
     n = length(z)
-    maximum(abs(i / n - (1 - exp(-z[i]^2 / 2))) for i in 1:n)
+    F = [1 - exp(-v^2 / 2) for v in z]
+    maximum(max(i / n - F[i], F[i] - (i - 1) / n) for i in 1:n)
 end
 
 reference_mstep(d, s2, grid_nm, idxs) =
@@ -427,13 +428,14 @@ end
     cam = SMLMData.IdealCamera(1:64, 1:64, 0.1)
     em = [SMLMData.Emitter2DFit(0.5 + 0.4k + 0.002j, 1.0,
               1000.0, 0.0, 0.01, 0.01, 0.0, 0.0, 0.0, 1, 2k + j, 0, 1)
-          for k in 1:4 for j in 1:2]
+          for k in 1:6 for j in 1:2]
     smld = SMLMData.BasicSMLD(em, cam, 1, 1, Dict{String, Any}())
     for graph_max_gb in (0.0, Inf)
         Random.seed!(11)
         f = estimate_se_adjust(smld; graph_max_gb, max_steps = 1,
                 n_iterations = 100, burn_in = 20, n_boot = 73, grid_um = 0.0:0.002:0.014,
-                return_diagnostics = true)
+                block_um = 0.3, return_diagnostics = true)     # one block to a pair
+        @test f.n_blocks == 6
         @test f.graph_cached == (graph_max_gb == Inf)
         @test f.graph_est_gb isa Float64
         @test graph_max_gb == 0.0 ? isnan(f.graph_est_gb) : isfinite(f.graph_est_gb)

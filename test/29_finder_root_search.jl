@@ -11,12 +11,32 @@ rootsearch_mstep_rb(d, s2, grid, ix; ks_noise = 0.01, interpolate = false) =
     # Synthetic finder results exercise the automatic-application policy without
     # a finder E-step or BaGoL run. A censored result must be rejected before its
     # tau_hat_um is even read.
-    censored = (; censored = true, converged = false, tau_max_um = 0.05)
+    # `start`: the first grouping, with a scatter that chance does not explain
+    # The later one, nearer the value found, does not decide.
+    start(p) = [(; g_nm = 8.0, n_pairs = 11, p_chance = p), (; g_nm = 9.0, n_pairs = 11, p_chance = 1 - p)]
+    many = start(1e-9)
+    censored = (; censored = true, converged = false, tau_max_um = 0.05, instr = many)
     @test_throws ErrorException SMLMBaGoL._auto_se_adjust_from_finder(censored)
     @test_throws r"no self-consistent tau at or below tau_max_um=0\.05 μm \(censored at the cap\).*over-merging or a model mismatch.*numeric se_adjust \(μm\).*subset with estimate_se_adjust" SMLMBaGoL._auto_se_adjust_from_finder(censored)
     for converged in (true, false)
-        found = (; censored = false, converged, tau_hat_um = 0.016, tau_max_um = 0.05)
-        @test SMLMBaGoL._auto_se_adjust_from_finder(found) == 0.016
+        found = (; censored = false, converged, tau_hat_um = 0.006, tau_max_um = 0.05,
+                   start_overmerged = true, path_um = [(0.008, 0.007)], instr = many)
+        @test SMLMBaGoL._auto_se_adjust_from_finder(found) == 0.006
+    end
+    # A start at or below the root breaks the method's premise: refused, with both numbers.
+    below = (; censored = false, converged = true, tau_hat_um = 0.0093, tau_max_um = 0.05,
+               start_overmerged = false, path_um = [(0.008, 0.0088)], instr = many)
+    @test_throws r"refused its own estimate of 9\.3 nm.*started at 8\.0 nm.*larger start does not settle.*numeric se_adjust" SMLMBaGoL._auto_se_adjust_from_finder(below)
+    # No E-step with a pair: there is nothing to estimate, and the start value is not applied.
+    none = (; censored = false, converged = false, tau_hat_um = 0.008, tau_max_um = 0.05,
+              start_overmerged = false, path_um = Tuple{Float64, Float64}[], instr = NamedTuple[])
+    @test (@test_logs (:warn, r"cannot be estimated") SMLMBaGoL._auto_se_adjust_from_finder(none)) == 0.0
+    # When the scatter is chance, the same two failures say nothing about tau: the run goes on
+    # with the start of the search, neither the value found nor the cap.
+    for failed in (merge(censored, (; start_overmerged = true, tau_hat_um = 0.05)), below)
+        chance = merge(failed, (; instr = start(0.002)))
+        @test (@test_logs (:warn, r"too little data.*goes on with 8\.0 nm") SMLMBaGoL._auto_se_adjust_from_finder(chance)) == 0.008
+        @test_throws ErrorException SMLMBaGoL._auto_se_adjust_from_finder(merge(failed, (; instr = start(0.0005))))
     end
 end
 

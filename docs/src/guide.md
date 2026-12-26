@@ -17,6 +17,8 @@ the following before running:
 - **Input** — a `SMLMData.SMLD` (e.g. a `BasicSMLD`) of 2D fitted localizations
   (`Emitter2DFit`), or a `Vector{Emitter2DFit}` together with a `camera`. Each localization
   must carry its fitted uncertainty `σ_x`, `σ_y` — that precision is what BaGoL groups by.
+  A localization with an infinite `σ_x` or `σ_y`, as fitters mark a failed fit, is left out with a
+  warning that counts them. Other impossible values (`NaN`, `σ ≤ 0`, an invalid `σ_xy`) stop the run.
 - **Cleaned input** — spurious detections and multi-emitter fits (one localization standing
   for two or more emitters) should be removed in preprocessing first; BaGoL assumes each
   localization is a real observation of a single emitter.
@@ -50,11 +52,16 @@ result_smld, diagnostics = run_bagol(locs; camera=camera)
 It returns a tuple `(result_smld, diagnostics)`:
 
 - `result_smld` — a `BasicSMLD` whose `emitters` are the grouped emitters
-  (`Emitter2DFit`, each carrying a posterior position uncertainty),
+  (`Emitter2DFit`, each carrying a posterior position uncertainty). Their field `photons`
+  holds the **number of localizations** of the emitter, not photons.
 - `diagnostics` — a [`BaGoLDiagnostics`](@ref) summarizing the posterior (see
   [What you get back](#What-you-get-back)).
 
 Positions and uncertainties are in **micrometers (μm)** throughout.
+
+The localizations of all data sets (`dataset`) of the input are taken as **one recording** of one
+field: localizations at the same place in two data sets are the same emitter. Run different samples
+one by one.
 
 ## Key options
 
@@ -90,7 +97,7 @@ value throws an `ArgumentError`.
 
 | Option | Values (default first) | Meaning |
 |---|---|---|
-| `spatial_model` | `:locmix`, `:ipp`, `:flat` | The spatial prior on emitter positions: the localization-mixture prior (`:locmix`, the default; it normalizes its position prior per partition, so its output depends on the partitioning, and dense fields, where precision-DBSCAN percolates into large partitions, are under-counted), an inhomogeneous Poisson process (`:ipp`: a fixed pilot intensity map times a learned global density; partition-invariant and calibrated for dense fields, but it under-splits isolated structures such as rulers, origami and single-structure fields, where `:locmix` is the better choice), or a flat (uniform) prior (`:flat`). `intensity_bandwidth` (default `0.2` μm) sets the `:ipp` pilot-map bandwidth. |
+| `spatial_model` | `:locmix`, `:ipp`, `:flat` | The spatial prior on emitter positions: the localization-mixture prior (`:locmix`, the default; it normalizes its position prior per partition, so its output depends on the partitioning, and dense fields, where precision-DBSCAN percolates into large partitions, are under-counted), an inhomogeneous Poisson process (`:ipp`: a fixed pilot intensity map times a learned global density; partition-invariant and calibrated for dense fields, but it can count a structure alone in its field high: up to 13% in simulated grids with spots 5σ apart, within 1% at 10σ. For close spots `:locmix` is the better choice), or a flat (uniform) prior (`:flat`). `intensity_bandwidth` (default `0.2` μm) sets the `:ipp` pilot-map bandwidth. |
 | `allocation_model` | `:dm`, `:decoupled`, `:categorical` | The partition prior over localization-to-emitter assignments. `:dm` is the Dirichlet-Multinomial partition prior. |
 | `k_prior` | `:auto`, `:poisson`, `:none` | Gating of the emitter-count (`K`) prior. `:auto` uses the spatial model's default policy; `:poisson` is only valid with `spatial_model=:ipp` or `:flat` and throws otherwise. |
 
@@ -128,6 +135,8 @@ Alongside the grouped `BasicSMLD`, `run_bagol` returns a [`BaGoLDiagnostics`](@r
   default 1 nm pixel, 0.2 GB at 5 nm
 - `se_adjust` — the applied uncertainty correction `(τx, τy)` in μm, or `nothing`
 - `convergence_trace` — per-sync `K`/μ/shape trace for burn-in assessment
+- `count_trace` — the field's emitter count at every recorded iteration (`posterior_k` is its
+  histogram); [`count_rhat`](@ref) compares it between runs
 
 ### Is the run sane?
 
@@ -141,10 +150,16 @@ A quick checklist on the returned `diagnostics`:
   chain is actually exploring `K`. All-zero `K`-move acceptance means it is stuck at one `K`.
 - **`convergence_trace`** — the `K` / μ / shape traces should settle before `burn_in`; if they
   are still trending at the end, raise `n_iterations` and `burn_in`.
+- **[`count_rhat`](@ref)** — for a count you will report, run twice with different seeds and
+  compare: `count_rhat(d1, d2)` returns `rhat`, the average count of each run and their
+  relative `difference`. An `rhat` above 1.2 means the two disagree by more than their own
+  fluctuations. If the difference matters to you, double `n_iterations` and `burn_in` and run
+  both again.
 - **`final_μ`, `final_shape`** — the learned blink statistics. A surprisingly large `final_μ`
   usually signals under-splitting (too few emitters, each absorbing too many localizations).
 - **`se_adjust`** — when you used `:auto`, this is the `τ` that was applied; a large value
-  means the reported `σ` was badly underestimated (see [Uncertainty correction](#Uncertainty-correction)).
+  means the reported `σ` was badly underestimated. Exactly 8 nm, with a warning, means that the field was
+  too small to measure it (see [Uncertainty correction](#Uncertainty-correction)).
 
 ## Uncertainty correction
 
@@ -161,19 +176,24 @@ diagnostics.se_adjust                                         # the (τx, τy) t
 
 The method requires `g_start_um` above the root. The unchanged 8 nm default suits
 τ below 8 nm. For larger τ, such as
-16 nm, call `estimate_se_adjust(smld; g_start_um=0.03)` and pass the
+16 nm, call `estimate_se_adjust(smld; g_start_um=0.03)` on isolated molecules and pass the
 estimate as a numeric `se_adjust`. Starting below the root can find a spurious,
 too-small τ through under-merged groupings. The finder reports `start_overmerged`
 from `m(g_start) < g_start` at the first E-step (false if there is no evaluation).
-When `m(g_start) ≥ g_start`, it warns with both values in nm, and `:auto` adds
-"; start below the root" to its progress note.
+When `m(g_start) ≥ g_start`, it warns with both values in nm, and `:auto` stops with an
+error that gives the refused estimate: from such a start, close molecules merged into one
+group cannot be told from a larger τ, and a larger start gives the merged molecules the same
+false value. In a field too small to tell, where the scatter of the localizations is within what their σ
+and an ordinary extra error give by chance, `:auto` warns and goes on with the start value, 8 nm. So `:auto` never applies more than
+8 nm. Measure a larger τ on isolated molecules (well apart, one spot each) and pass it as a numeric
+`se_adjust`.
 
 The automatic estimator is **isotropic** — it finds a single scalar `τ`, then reports and
 applies it as `(τx, τy)` with `τx = τy`. Its initial M-step grid is 0–14 nm and extends
 when the top qualifies, up to the numerical `tau_max_um` cap (default 50 nm).
 This evaluates the same right-biased KS rule over the range the data need.
 A result with `censored=true` has `converged=false`: `tau_hat_um` is a lower bound
-at the cap, not a root. `:auto` throws an `ErrorException` before applying a
+at the cap, not a root. `:auto` never applies a
 censored result: pass a numeric `se_adjust` (μm), or estimate τ on a subset with
 `estimate_se_adjust`. Uncensored estimates are still applied when unconverged,
 with a progress-line note. Direct finder results include `grid_top_um`,
@@ -204,7 +224,7 @@ when you load `CairoMakie` and `SMLMRender`, respectively.
 
 `run_bagol` automatically partitions large datasets with precision-weighted DBSCAN
 clustering, runs the partitions in parallel with synchronized global hierarchical updates,
-and deduplicates boundary emitters via Hungarian matching. Run with threads enabled
+and merges emitters found on both sides of a cut. Run with threads enabled
 (`julia --threads=auto`) to use the parallelism.
 
 ```julia
@@ -214,6 +234,16 @@ result_smld, diagnostics = run_bagol(smld;
     overlap            = :auto,  # boundary overlap for cross-partition context
     sync_interval      = 100)    # iterations between global μ/shape updates
 ```
+
+With many localizations per emitter, raise `max_partition_size` to about 12 times that number
+(2500 at 200 localizations per emitter). Dense regions are cut into pieces of at most this many
+localizations, and an emitter on a cut is seen in two pieces; in dense simulated fields, pieces of
+about five emitters gave counts 9 to 14% high, and pieces of twelve were within 2%. `run_bagol`
+warns when it cuts pieces that small.
+
+A region no wider than about one emitter is never cut, however many localizations it has. Its
+memory grows with the square of that number, so take fixed markers out of the data first, or set
+`skip_partition_size` to leave out regions of at least that many localizations.
 
 ## Advanced: direct chain access
 

@@ -93,7 +93,8 @@ of motion; for 3D motion use `run_collapsed_chain` directly.
 
 When `motion=:linear`, each recovered emitter carries a posterior velocity
 ``\hat{\mathbf v}_k`` (and position ``\hat{\boldsymbol\mu}_k`` at the reference time) from
-``\hat{\boldsymbol\beta} = B^{-1}\mathbf b``. These are summarized in the diagnostics:
+``\hat{\boldsymbol\beta} = B^{-1}\mathbf b``. The posterior image shows the same position with its
+uncertainty, which includes that of the motion. The velocities are summarized in the diagnostics:
 
 ```julia
 result, diag = run_bagol(smld; motion=:linear, motion_sigma=0.002)
@@ -135,7 +136,8 @@ default `0.002` (2 nm) is deliberately tight. If residual **global** drift is th
 fix it upstream — per-emitter slopes would each absorb the shared trend and *mask* it.
 
 ```julia
-# Opt-in via the kwarg or the config
+# Opt-in via the kwarg or the config. The config's default se_adjust=:auto does not work with
+# motion, so give the extra localization error as a number (μm)
 run_bagol(smld; motion=:linear, motion_sigma=0.002)
-run_bagol(smld, BaGoLConfig(motion=:linear, motion_sigma=0.002))
+run_bagol(smld, BaGoLConfig(motion=:linear, motion_sigma=0.002, se_adjust=0.0))
 ```

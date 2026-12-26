@@ -53,6 +53,15 @@ struct CategoricalAllocation <: AbstractAllocationModel end
 @inline partition_prior(::DecoupledAllocation, state, N, shape) = 0.0
 @inline partition_prior(::CategoricalAllocation, state, N, shape) = -Float64(N) * log(Float64(state.n_active))
 
+# Change of the log partition prior when one of K clusters splits into parts of n_a and n_b.
+_partition_prior_split(::DMAllocation, K::Int, N::Int, γ::Float64, n_a::Int, n_b::Int) =
+    loggamma((K + 1) * γ) - loggamma(K * γ) - loggamma(γ) -
+    loggamma(N + (K + 1) * γ) + loggamma(N + K * γ) +
+    loggamma(n_a + γ) + loggamma(n_b + γ) - loggamma(n_a + n_b + γ)
+_partition_prior_split(::DecoupledAllocation, K::Int, N::Int, γ::Float64, n_a::Int, n_b::Int) = 0.0
+_partition_prior_split(::CategoricalAllocation, K::Int, N::Int, γ::Float64, n_a::Int, n_b::Int) =
+    -N * log((K + 1) / K)
+
 """MH correction factor for Gibbs allocation (DM ratio or 1.0)."""
 @inline mh_correction(::DMAllocation, n_new, n_old, γ) = min(1.0, (n_new + γ) / (n_old + γ))
 @inline mh_correction(::DecoupledAllocation, n_new, n_old, γ) = 1.0
@@ -186,6 +195,182 @@ function _log_count_posterior(K::Int, N::Int,
 end
 
 # ============================================================================
+# Clusters too far from a localization to take it
+# ============================================================================
+#
+# The sweep and birth/death weigh every active cluster k by the predictive density of one
+# localization l and draw one. Almost all of that weight is on the few clusters near l. The
+# others are left out, but only after a bound shows that their weight does not count.
+#
+# With a flat position prior and the emitter position integrated out, the predictive is a
+# normal density in the distance vector δ between l and the cluster's posterior mean θ̂_k:
+#
+#     w_k = N(δ; 0, S),   S = Σ_l + Λ_k⁻¹   (localization covariance + posterior covariance).
+#
+# S ⪰ Σ_l gives |S| ≥ |Σ_l|. The part of δ in the x-y plane, of length d, gives
+# δᵀS⁻¹δ ≥ d²/λ, with λ the largest variance of the x-y block of S, and
+# λ ≤ s_l + s_k when s_l and s_k are at least the largest variance of the two x-y blocks.
+# The largest sum of absolute values along a row is such an s for any covariance matrix
+# (Gershgorin), whatever its axes and correlation. Hence in D dimensions
+#
+#     log w_k ≤ c_l - d²/(2(s_l + s_k)),   c_l = -(D/2)log(2π) - ½log|Σ_l|.
+#
+# :ipp and :locmix multiply w_k by g(θ̂_k with l)/g(θ̂_k), with g the prior density at the
+# posterior mean. That factor is at most exp(h_k), h_k = max log g - log g(θ̂_k); h_k = 0 for
+# :flat. With w_ref the weight of any one cluster, computed in full, cluster k is left out
+# exactly when
+#
+#     c_l + h_k - d²/(2(s_l + s_k)) < log w_ref - 50,   which gives w_k < e⁻⁵⁰ w_ref.
+#
+# Cluster labels are Int16, so at most 32767 clusters are left out together. Their share of
+# the summed weight is below 32767·e⁻⁵⁰ = 6e-18, less than the rounding of that sum (2⁻⁵³ =
+# 1.1e-16): the draw is the one over all clusters, and the target is unchanged. If the
+# reference explains l badly the bound moves out with it, up to weighing every cluster, so no
+# separate rule is needed for a localization that no cluster explains well.
+#
+# Clusters without such a bound (linear motion, several cues) are always weighed.
+const _NEGLIGIBLE = 50.0
+
+"""At least the largest eigenvalue of the x-y block of a covariance matrix."""
+@inline _xy_variance_bound(Σ::SMatrix) = max(Σ[1, 1], Σ[2, 2]) + abs(Σ[1, 2])
+
+"""
+At least the gain in log prior density at a posterior mean that starts from `(x, y)`. Infinite,
+so that no cluster is left out, for a spatial model that does not say.
+"""
+@inline _prior_headroom(::AbstractSpatialModel, x::Float64, y::Float64) = Inf
+@inline _prior_headroom(::FlatSpatial, x::Float64, y::Float64) = 0.0
+@inline _prior_headroom(sp::IntensitySpatial, x::Float64, y::Float64) =
+    sp.map.log_max - log_intensity(sp.map, x, y)
+@inline _prior_headroom(sp::LocmixSpatial, x::Float64, y::Float64) =
+    sp.grid.log_max - log_prior_locmix(sp.grid, x, y)
+
+"""
+    _position_bound(cs, sp) -> (x, y, s_k, h_k)
+    _position_bound(lp) -> (x, y, s_l, c_l)
+
+A cluster's or a localization's part of the bound above. A cluster without one gets infinite
+`s_k` and `h_k`, which never rule it out.
+"""
+@inline function _position_bound(cs::ClusterStats, sp::AbstractSpatialModel)
+    det(cs.Λ) > 0 || return (0.0, 0.0, Inf, Inf)
+    Σ = inv(cs.Λ)
+    θ = Σ * cs.η
+    return θ[1], θ[2], _xy_variance_bound(Σ), _prior_headroom(sp, θ[1], θ[2])
+end
+@inline _position_bound(::AbstractClusterStats, ::AbstractSpatialModel) = (0.0, 0.0, Inf, Inf)
+@inline _position_bound(lp::LocPrecision{D}) where {D} =
+    (lp.pos[1], lp.pos[2], _xy_variance_bound(inv(lp.Λ)), -(D / 2) * log(2π) - 0.5 * lp.log_det)
+@inline _position_bound(::AbstractLocPrecision) = (0.0, 0.0, 0.0, 0.0)
+
+@inline function _set_bound!(cache::_ClusterCache, i::Int, cs::AbstractClusterStats,
+                             sp::AbstractSpatialModel)
+    @inbounds cache.x[i], cache.y[i], cache.spread[i], cache.headroom[i] = _position_bound(cs, sp)
+    return nothing
+end
+
+"""
+    _list_clusters!(cache, state, skip=0) -> n
+
+List the active clusters except the one in slot `skip`, with their bounds. Returns how many.
+"""
+function _list_clusters!(cache::_ClusterCache, state::CollapsedState, skip::Int=0)
+    K = state.n_active
+    for v in (cache.slots, cache.near)
+        resize!(v, K)
+    end
+    for v in (cache.log_ml, cache.x, cache.y, cache.spread, cache.headroom,
+              cache.log_ml_with, cache.log_weight, cache.weight)
+        resize!(v, K)
+    end
+    resize!(cache.entry, length(state.active))
+    n = 0
+    @inbounds for slot in eachindex(state.active)
+        (state.active[slot] && slot != skip) || continue
+        n += 1
+        cache.slots[n] = slot
+        cache.entry[slot] = n
+        _set_bound!(cache, n, state.clusters[slot], state.spatial)
+    end
+    return n
+end
+
+"""
+    _near_clusters!(cache, n, lp, ref, log_w_ref) -> n_near
+
+List in `cache.near` those of the first `n` entries that the bound does not rule out for the
+localization `lp`, given that entry `ref` has log weight `log_w_ref` (`ref = 0` and `-Inf`
+when there is none: nothing is ruled out). Entry `ref` is always listed.
+"""
+@inline function _near_clusters!(cache::_ClusterCache, n::Int, lp::AbstractLocPrecision,
+                                 ref::Int, log_w_ref::Float64)
+    x, y, s_l, c_l = _position_bound(lp)
+    margin = isfinite(log_w_ref) ? c_l - log_w_ref + _NEGLIGIBLE : Inf
+    n_near = 0
+    @inbounds for i in 1:n
+        d² = (x - cache.x[i])^2 + (y - cache.y[i])^2
+        far = d² > 2 * (s_l + cache.spread[i]) * (margin + cache.headroom[i])
+        cache.near[n_near + 1] = i
+        n_near += !far | (i == ref)
+    end
+    return n_near
+end
+
+"""
+    _nearest_cluster(cache, n, lp) -> entry
+
+The entry with the largest upper bound on its weight: the reference when no cluster is one
+already.
+"""
+function _nearest_cluster(cache::_ClusterCache, n::Int, lp::AbstractLocPrecision)
+    x, y, s_l, _ = _position_bound(lp)
+    best = 1
+    best_bound = -Inf
+    @inbounds for i in 1:n
+        d² = (x - cache.x[i])^2 + (y - cache.y[i])^2
+        bound = cache.headroom[i] - d² / (2 * (s_l + cache.spread[i]))
+        if bound > best_bound
+            best = i
+            best_bound = bound
+        end
+    end
+    return best
+end
+
+"""
+    _relative_weights!(cache, n_near) -> (largest, total)
+
+Set `cache.weight` to the weights of the listed clusters divided by the largest. Returns the
+log of the largest and the sum of the divided weights.
+"""
+@inline function _relative_weights!(cache::_ClusterCache, n_near::Int)
+    log_weight = cache.log_weight
+    @inbounds largest = log_weight[1]
+    @inbounds for q in 2:n_near
+        log_weight[q] > largest && (largest = log_weight[q])
+    end
+    total = 0.0
+    @inbounds for q in 1:n_near
+        w = exp(log_weight[q] - largest)
+        cache.weight[q] = w
+        total += w
+    end
+    return largest, total
+end
+
+"""Draw one of the listed clusters (its place in `cache.near`) with probability `weight/total`."""
+@inline function _draw_near(cache::_ClusterCache, n_near::Int, total::Float64)
+    inv_total = 1.0 / total
+    u = rand()
+    cumsum_p = 0.0
+    @inbounds for q in 1:n_near
+        cumsum_p += cache.weight[q] * inv_total
+        u < cumsum_p && return q
+    end
+    return n_near       # the probabilities summed to just under 1 and u fell in the gap
+end
+
+# ============================================================================
 # Allocation Gibbs sweep
 # ============================================================================
 
@@ -200,15 +385,19 @@ clusters. Behavior depends on `state.allocation`:
 Sole occupants are skipped to maintain K during the sweep. Only split/merge
 moves change K.
 
-Uses precomputed LocPrecision data for zero-allocation inner loop.
+A cluster's marginal likelihood changes only when it loses or gains a localization, so it is
+kept (`_ClusterCache`) and not computed again for every localization. Clusters whose weight is
+proven negligible are not weighed (`_NEGLIGIBLE`).
 """
 function gibbs_allocation_sweep!(state::CollapsedState,
                                   locs::Vector{<:SMLMData.AbstractEmitter},
                                   μ::Float64, shape::Float64)
     N = length(locs)
     loc_precs = state._loc_precs
+    clusters = state.clusters
+    assignments = state.assignments
     sp = state.spatial
-    K = state.n_active  # Fixed for this sweep
+    γ = dm_gamma(state.allocation, Float64(shape))
 
     # In-place Fisher-Yates shuffle of workspace permutation buffer
     perm = state._perm
@@ -217,125 +406,65 @@ function gibbs_allocation_sweep!(state::CollapsedState,
         perm[i], perm[j] = perm[j], perm[i]
     end
 
-    active_slots = state._active_slots
-    log_probs = state._log_probs
-
-    # Collect active cluster indices once (K is fixed during sweep)
-    idx = 0
-    @inbounds for j in eachindex(state.active)
-        if state.active[j]
-            idx += 1
-            active_slots[idx] = j
-        end
+    cache = state._cache
+    K = _list_clusters!(cache, state)  # Fixed for this sweep
+    @inbounds for i in 1:K
+        cache.log_ml[i] = spatial_ml(clusters[cache.slots[i]], sp)
     end
 
     @inbounds for loc_pos in 1:N
         loc_idx = perm[loc_pos]
         lp = loc_precs[loc_idx]
-        old_cluster = state.assignments[loc_idx]
+        old_slot = Int(assignments[loc_idx])
+        old = old_slot > 0 && state.active[old_slot] ? cache.entry[old_slot] : 0  # 0: unassigned
 
-        # Skip sole occupants to maintain K during sweep
-        if old_cluster > 0 && state.active[old_cluster] && state.clusters[old_cluster].n <= 1
-            continue
-        end
-
-        # Remove loc from current cluster
-        if old_cluster > 0 && state.active[old_cluster]
-            state.clusters[old_cluster] = remove_loc(state.clusters[old_cluster], lp)
+        # Remove loc from its cluster; the weight of returning there is the reference that
+        # rules out far clusters.
+        log_ml_back = 0.0
+        log_w_back = -Inf
+        if old > 0
+            # Skip sole occupants to maintain K during sweep
+            clusters[old_slot].n <= 1 && continue
+            clusters[old_slot] = remove_loc(clusters[old_slot], lp)
+            cache.log_ml[old] = spatial_ml(clusters[old_slot], sp)
+            log_ml_back = spatial_ml(add_loc(clusters[old_slot], lp), sp)
+            log_w_back = log_ml_back - cache.log_ml[old]
         end
 
         # Predictive-only proposal weights (MH-corrected for DM target):
         #   q(z_i = k) ∝ predictive(x_i | cluster_k)
         # MH acceptance handles (n_{-i,k} + γ) DM factor: α = (n_new+γ)/(n_old+γ)
-        γ = dm_gamma(state.allocation, Float64(shape))
-        for i in 1:K
-            slot = active_slots[i]
-            cs = state.clusters[slot]
-            log_probs[i] = spatial_pred(cs, lp, sp)
+        n_near = _near_clusters!(cache, K, lp, old, log_w_back)
+        for q in 1:n_near
+            i = cache.near[q]
+            log_ml_with = i == old ? log_ml_back :
+                          spatial_ml(add_loc(clusters[cache.slots[i]], lp), sp)
+            cache.log_ml_with[q] = log_ml_with
+            cache.log_weight[q] = log_ml_with - cache.log_ml[i]
         end
-
-        # In-place log-sum-exp normalization → probabilities in log_probs[1:K]
-        max_lp = log_probs[1]
-        for i in 2:K
-            if log_probs[i] > max_lp
-                max_lp = log_probs[i]
-            end
-        end
-        total = 0.0
-        for i in 1:K
-            v = exp(log_probs[i] - max_lp)
-            log_probs[i] = v
-            total += v
-        end
-        inv_total = 1.0 / total
-
-        # Sample from categorical (cumulative sum)
-        u = rand()
-        cumsum_p = 0.0
-        chosen = K  # default to last cluster
-        for i in 1:K
-            cumsum_p += log_probs[i] * inv_total
-            if u < cumsum_p
-                chosen = i
-                break
-            end
-        end
+        _, total = _relative_weights!(cache, n_near)
+        q = _draw_near(cache, n_near, total)
+        new = cache.near[q]
+        log_ml_new = cache.log_ml_with[q]
 
         # MH correction via dispatch: DMAllocation corrects with (n+γ) ratio,
         # DecoupledAllocation always returns α=1.0 (no correction)
-        proposed_slot = active_slots[chosen]
-        final_slot = proposed_slot
-        if old_cluster > 0 && state.active[old_cluster] && proposed_slot != old_cluster
-            n_proposed = Float64(state.clusters[proposed_slot].n)
-            n_old = Float64(state.clusters[old_cluster].n)
-            α = mh_correction(state.allocation, n_proposed, n_old, γ)
-            if rand() >= α
-                final_slot = old_cluster
+        if old > 0 && new != old
+            n_new = Float64(clusters[cache.slots[new]].n)
+            n_old = Float64(clusters[old_slot].n)
+            if rand() >= mh_correction(state.allocation, n_new, n_old, γ)
+                new = old
+                log_ml_new = log_ml_back
+            else
+                _set_bound!(cache, old, clusters[old_slot], sp)
             end
         end
-        state.clusters[final_slot] = add_loc(state.clusters[final_slot], lp)
-        state.assignments[loc_idx] = Int16(final_slot)
+        slot = cache.slots[new]
+        clusters[slot] = add_loc(clusters[slot], lp)
+        cache.log_ml[new] = log_ml_new
+        _set_bound!(cache, new, clusters[slot], sp)
+        assignments[loc_idx] = Int16(slot)
     end
-end
-
-# ============================================================================
-# Rollback helpers (used by split/merge MH moves)
-# ============================================================================
-
-"""
-    _save_rollback!(state)
-
-Save current state into rollback buffers for MH rejection.
-Zero-allocation: copies into pre-allocated buffers.
-"""
-function _save_rollback!(state::CollapsedState)
-    n = length(state.clusters)
-    # Resize rollback buffers if needed (rare — only when cluster array grew)
-    if length(state._rollback_clusters) < n
-        resize!(state._rollback_clusters, n)
-        resize!(state._rollback_active, n)
-    end
-    copyto!(state._rollback_assignments, state.assignments)
-    @inbounds for i in 1:n
-        state._rollback_clusters[i] = state.clusters[i]
-        state._rollback_active[i] = state.active[i]
-    end
-end
-
-"""
-    _restore_rollback!(state, old_n_active, old_len)
-
-Restore state from rollback buffers.
-"""
-function _restore_rollback!(state::CollapsedState, old_n_active::Int, old_len::Int)
-    copyto!(state.assignments, state._rollback_assignments)
-    resize!(state.clusters, old_len)
-    resize!(state.active, old_len)
-    @inbounds for i in 1:old_len
-        state.clusters[i] = state._rollback_clusters[i]
-        state.active[i] = state._rollback_active[i]
-    end
-    state.n_active = old_n_active
 end
 
 # ============================================================================
@@ -367,6 +496,20 @@ _uses_poisson_k_prior(state::CollapsedState) = state.use_poisson_k_prior
 _data_scaled_rho_start(::AbstractSpatialModel) = false
 _data_scaled_rho_start(::FlatSpatial) = true
 _data_scaled_rho_start(::IntensitySpatial) = true
+
+# Rate b (μm²) of the Gamma(a, b) prior on the emitter density ρ when none is given: an area
+# without emitters, set by the localization uncertainty (median σ², in x and y) rather than
+# in absolute units, so the answer does not depend on the size of the field or on the length
+# unit. It is small against any field of many emitters and large against the scatter of one
+# emitter, whose own bounding box would otherwise be read as a tiny, very dense field.
+const _RHO_PRIOR_RATE_SIGMA2 = 300.0
+_rho_prior_rate(rate::Real, locs) = Float64(rate)
+_rho_prior_rate(::Nothing, locs) =
+    _RHO_PRIOR_RATE_SIGMA2 * median(Float64(l.σ_x) * Float64(l.σ_y) for l in locs)
+
+# Without a Poisson K prior (:locmix) ρ is not in the target and keeps its start value:
+# report NaN, not a number that reads as a measured density.
+_reported_rho(state::CollapsedState, ρ::Float64) = _uses_poisson_k_prior(state) ? ρ : NaN
 
 function _initial_rho(rho, use_data_start::Bool, N, μ0, A, a, b)
     return rho !== nothing ? Float64(rho) : use_data_start ? N / (μ0 * A) : a / b
@@ -410,9 +553,69 @@ function _log_dm_partition(state::CollapsedState, N::Int, γ::Float64)
     return lp
 end
 
+"""
+    _log_counts_split(am, K, N, γ, shape, μ, n_a, n_b) -> Float64
+
+Change of `log P(N | K) + log P(z | K, N)`, the count model times the partition prior, when one
+of `K` clusters splits into parts of `n_a` and `n_b` localizations.
+"""
+function _log_counts_split(am::AbstractAllocationModel, K::Int, N::Int, γ::Float64,
+                           shape::Float64, μ::Float64, n_a::Int, n_b::Int)
+    if am isa DMAllocation && am.gamma === nothing
+        # Only here, where the concentration γ is `shape` itself, do the Γ(Kγ)/Γ(N + Kγ) of the
+        # partition prior and the Γ(N + K·shape)/Γ(K·shape) of the count model cancel. The
+        # product is then one factor p^γ Γ(n + γ)/Γ(γ), p = γ/(γ + μ), per cluster, and the
+        # change needs neither K nor N. A fixed `gamma` leaves both in.
+        return γ * log(shape / (shape + μ)) + loggamma(n_a + γ) + loggamma(n_b + γ) -
+               loggamma(n_a + n_b + γ) - loggamma(γ)
+    end
+    return _partition_prior_split(am, K, N, γ, n_a, n_b) +
+           _log_count_posterior(K + 1, N, shape, μ) - _log_count_posterior(K, N, shape, μ)
+end
+
+"""
+    _log_target_split(state, N, μ, shape, ρ, K, whole, a, b) -> Float64
+
+Log ratio of the target after to before the cluster `whole`, one of `K`, splits into `a` and
+`b`. The other clusters cancel. Split/merge and birth/death both use it; a merge and a death
+take its negative.
+"""
+function _log_target_split(state::CollapsedState, N::Int, μ::Float64, shape::Float64,
+                           ρ::Float64, K::Int, whole::CS, a::CS, b::CS) where {CS<:AbstractClusterStats}
+    am = state.allocation
+    sp = state.spatial
+    log_ratio = spatial_ml(a, sp) + spatial_ml(b, sp) - spatial_ml(whole, sp) +
+                _log_counts_split(am, K, N, dm_gamma(am, shape), shape, μ, Int(a.n), Int(b.n))
+    # Poisson K prior only under flat/IPP spatial models. Under locmix, the NegBin count model
+    # + DM partition prior fully specify P(K,z); no separate K prior per docs/math_reference.md.
+    if _uses_poisson_k_prior(state)
+        # log Poisson(K+1; ρA) - log Poisson(K; ρA) = log(ρA) - log(K+1).
+        # ---- K! occupied-label multiplicity correction (K-changing move) ----
+        # The coherent Poisson-emitter posterior over K carries the K! labeling factor that
+        # the canonical (T1) kernel drops: + log(K+1)! - log K! = + log(K+1), which cancels
+        # the prior's own - log(K+1). :locmix (pK ≡ 1) leaves it out by modeling choice
+        # (K ≤ N, so a K!-weighted :locmix target would still be proper). EXACT at fixed
+        # hyperparameters (no e^{λm} carry-through, which only matters when learning μ/shape/ρ).
+        log_ratio += log(ρ) + spatial_log_area(sp)
+    end
+    return log_ratio
+end
+
 # ============================================================================
 # Restricted Gibbs sweeps (Jain-Neal improvement for split/merge)
 # ============================================================================
+
+"""
+    _prob_part_b(log_pred_a, log_pred_b) -> Float64
+
+Probability of part B for a localization with these log predictives in the two parts of a
+split, kept off 0 and 1.
+"""
+@inline function _prob_part_b(log_pred_a::Float64, log_pred_b::Float64)
+    max_lp = max(log_pred_a, log_pred_b)
+    p_b = exp(log_pred_b - max_lp) / (exp(log_pred_a - max_lp) + exp(log_pred_b - max_lp))
+    return clamp(p_b, 1e-300, 1.0 - 1e-300)
+end
 
 """
     _restricted_gibbs_sweep!(is_in_b, cs_a, cs_b, member_indices, loc_precs, grid, γ, track_density)
@@ -423,6 +626,9 @@ to predictive only, then MH-corrected with DM ratio α = (n_target+γ)/(n_curren
 
 If `track_density=true`, returns the log transition density including
 stay-via-rejection terms. Used for the final scan in Jain-Neal proposals.
+
+A member's log predictive in a part is the part's `spatial_ml` with it minus without it. The
+part a member neither leaves nor joins keeps its value, here and in the two functions below.
 
 Modifies `is_in_b` in place and returns updated (cs_a, cs_b, log_q).
 """
@@ -435,6 +641,8 @@ function _restricted_gibbs_sweep!(is_in_b::Union{BitVector, Vector{Bool}},
                                    am::AbstractAllocationModel=DMAllocation())
     m = length(member_indices)
     log_q = 0.0
+    ml_a = spatial_ml(cs_a, sp)
+    ml_b = spatial_ml(cs_b, sp)
 
     for idx in 3:m
         loc_idx = member_indices[idx]
@@ -443,18 +651,15 @@ function _restricted_gibbs_sweep!(is_in_b::Union{BitVector, Vector{Bool}},
 
         # Remove from current sub-cluster
         if was_in_b
-            cs_b = remove_loc(cs_b, lp)
+            cs_b = remove_loc(cs_b, lp); ml_b = spatial_ml(cs_b, sp)
         else
-            cs_a = remove_loc(cs_a, lp)
+            cs_a = remove_loc(cs_a, lp); ml_a = spatial_ml(cs_a, sp)
         end
 
         # Predictive-only proposal weights
-        log_pred_a = spatial_pred(cs_a, lp, sp)
-        log_pred_b = spatial_pred(cs_b, lp, sp)
-
-        max_lp = max(log_pred_a, log_pred_b)
-        q_b = exp(log_pred_b - max_lp) / (exp(log_pred_a - max_lp) + exp(log_pred_b - max_lp))
-        q_b = clamp(q_b, 1e-300, 1.0 - 1e-300)
+        with_a = add_loc(cs_a, lp); ml_with_a = spatial_ml(with_a, sp)
+        with_b = add_loc(cs_b, lp); ml_with_b = spatial_ml(with_b, sp)
+        q_b = _prob_part_b(ml_with_a - ml_a, ml_with_b - ml_b)
 
         # Dispatch on allocation model for sampling + density tracking
         n_a = Float64(cs_a.n)
@@ -465,9 +670,9 @@ function _restricted_gibbs_sweep!(is_in_b::Union{BitVector, Vector{Bool}},
         # Update state
         is_in_b[idx] = ends_in_b
         if ends_in_b
-            cs_b = add_loc(cs_b, lp)
+            cs_b = with_b; ml_b = ml_with_b
         else
-            cs_a = add_loc(cs_a, lp)
+            cs_a = with_a; ml_a = ml_with_a
         end
     end
 
@@ -502,6 +707,8 @@ function _restricted_gibbs_transition_density(start_is_in_b::Union{BitVector, Ve
     m < 3 && return 0.0
 
     log_q = 0.0
+    ml_a = spatial_ml(cs_a, sp)
+    ml_b = spatial_ml(cs_b, sp)
 
     for idx in 3:m
         loc_idx = member_indices[idx]
@@ -510,18 +717,15 @@ function _restricted_gibbs_transition_density(start_is_in_b::Union{BitVector, Ve
 
         # Remove from START position (hybrid state: earlier members already transitioned)
         if was_in_b
-            cs_b = remove_loc(cs_b, lp)
+            cs_b = remove_loc(cs_b, lp); ml_b = spatial_ml(cs_b, sp)
         else
-            cs_a = remove_loc(cs_a, lp)
+            cs_a = remove_loc(cs_a, lp); ml_a = spatial_ml(cs_a, sp)
         end
 
         # Predictive-only proposal weights
-        log_pred_a = spatial_pred(cs_a, lp, sp)
-        log_pred_b = spatial_pred(cs_b, lp, sp)
-
-        max_lp = max(log_pred_a, log_pred_b)
-        q_b = exp(log_pred_b - max_lp) / (exp(log_pred_a - max_lp) + exp(log_pred_b - max_lp))
-        q_b = clamp(q_b, 1e-300, 1.0 - 1e-300)
+        with_a = add_loc(cs_a, lp); ml_with_a = spatial_ml(with_a, sp)
+        with_b = add_loc(cs_b, lp); ml_with_b = spatial_ml(with_b, sp)
+        q_b = _prob_part_b(ml_with_a - ml_a, ml_with_b - ml_b)
 
         # DM counts for MH correction
         n_a = Float64(cs_a.n)
@@ -532,9 +736,9 @@ function _restricted_gibbs_transition_density(start_is_in_b::Union{BitVector, Ve
 
         # Add to TARGET position (building hybrid state for next step)
         if target_is_in_b[idx]
-            cs_b = add_loc(cs_b, lp)
+            cs_b = with_b; ml_b = ml_with_b
         else
-            cs_a = add_loc(cs_a, lp)
+            cs_a = with_a; ml_a = ml_with_a
         end
     end
 
@@ -560,24 +764,21 @@ function _sample_sequential_launch(member_indices::Vector{Int},
 
     cs_a = add_loc(empty_cluster(loc_precs), loc_precs[member_indices[1]])
     cs_b = add_loc(empty_cluster(loc_precs), loc_precs[member_indices[2]])
+    ml_a = spatial_ml(cs_a, sp)
+    ml_b = spatial_ml(cs_b, sp)
 
     for idx in 3:m
         loc_idx = member_indices[idx]
         lp = loc_precs[loc_idx]
 
         # Predictive-only allocation (no DM weighting)
-        log_pred_a = spatial_pred(cs_a, lp, sp)
-        log_pred_b = spatial_pred(cs_b, lp, sp)
-
-        max_lp = max(log_pred_a, log_pred_b)
-        p_b = exp(log_pred_b - max_lp) / (exp(log_pred_a - max_lp) + exp(log_pred_b - max_lp))
-        p_b = clamp(p_b, 1e-300, 1.0 - 1e-300)
-
-        if rand() < p_b
-            cs_b = add_loc(cs_b, lp)
+        with_a = add_loc(cs_a, lp); ml_with_a = spatial_ml(with_a, sp)
+        with_b = add_loc(cs_b, lp); ml_with_b = spatial_ml(with_b, sp)
+        if rand() < _prob_part_b(ml_with_a - ml_a, ml_with_b - ml_b)
+            cs_b = with_b; ml_b = ml_with_b
             is_in_b[idx] = true
         else
-            cs_a = add_loc(cs_a, lp)
+            cs_a = with_a; ml_a = ml_with_a
         end
     end
 
@@ -602,7 +803,7 @@ Returns the log probability of the given allocation (product of conditional
 assignment probabilities for members 3..m).
 """
 function _log_sequential_allocation(member_indices::Vector{Int},
-                                     is_in_b::Vector{Bool},
+                                     is_in_b::AbstractVector{Bool},
                                      loc_precs::Vector{<:AbstractLocPrecision},
                                      sp::AbstractSpatialModel,
                                      γ::Float64)
@@ -619,12 +820,7 @@ function _log_sequential_allocation(member_indices::Vector{Int},
         lp = loc_precs[loc_idx]
 
         # Predictive-only allocation (no DM weighting)
-        log_pred_a = spatial_pred(cs_a, lp, sp)
-        log_pred_b = spatial_pred(cs_b, lp, sp)
-
-        max_lp = max(log_pred_a, log_pred_b)
-        p_b = exp(log_pred_b - max_lp) / (exp(log_pred_a - max_lp) + exp(log_pred_b - max_lp))
-        p_b = clamp(p_b, 1e-300, 1.0 - 1e-300)
+        p_b = _prob_part_b(spatial_pred(cs_a, lp, sp), spatial_pred(cs_b, lp, sp))
 
         if is_in_b[idx]
             cs_b = add_loc(cs_b, lp)
@@ -638,137 +834,70 @@ function _log_sequential_allocation(member_indices::Vector{Int},
 end
 
 """
-    _do_sequential_split!(state, parent_slot, locs, γ; n_restricted_scans=0)
+    _neighbor_pair(locs) -> (i, j)
 
-Split `parent_slot` using sequential predictive allocation with random seeds,
-optionally followed by restricted Gibbs scans (Jain-Neal improvement).
+Draw two localizations that could share an emitter: `i` uniformly, then `j` among the others
+with weight `exp(-d²/2)`, where `d²` is their squared distance in units of the variance of
+their difference (the weight is 0.5 on average for two localizations of one emitter). `j` is
+drawn by rejection; `j = 0` when `length(locs)` draws found none, which happens for an
+isolated `i`.
 
-Two members are randomly selected as seeds (one for each sub-cluster),
-ensuring all binary partitions are reachable. Remaining members are processed
-in canonical (sorted by loc index) order for reproducible proposal density.
-
-With `n_restricted_scans > 0`: the sequential allocation serves as a "launch
-state," then `n_restricted_scans - 1` intermediate Gibbs sweeps improve the
-allocation, and one final sweep produces the proposal with computable density.
-Only the final sweep's density enters the MH ratio (intermediate sweeps are free).
-
-Returns (new_slot, log_q, member_indices, is_in_b).
+The draw uses the localizations only, never the current grouping, so its probability is the
+same for a split and for the merge that undoes it.
 """
-function _do_sequential_split!(state::CollapsedState, parent_slot::Int,
-                                locs::Vector{<:SMLMData.AbstractEmitter},
-                                γ::Float64;
-                                n_restricted_scans::Int = 5)
-    loc_precs = state._loc_precs
-    sp = state.spatial
+function _neighbor_pair(locs::Vector{<:SMLMData.AbstractEmitter})
     N = length(locs)
-
-    # Collect member indices
-    member_indices = Int[]
-    @inbounds for loc_idx in 1:N
-        if state.assignments[loc_idx] == parent_slot
-            push!(member_indices, loc_idx)
-        end
+    i = rand(1:N)
+    a = locs[i]
+    for _ in 1:N
+        j = rand(1:N)
+        j == i && continue
+        d² = _pair_distance²(a, locs[j])
+        u = rand()
+        # rand() is a multiple of 2⁻⁵³, so beyond this distance, where the weight is below
+        # 2⁻⁵³, only u = 0 can accept: the exponential need not be computed.
+        d² > 2 * 53 * log(2) && u > 0 && continue
+        u < exp(-d² / 2) && return i, j
     end
-    m = length(member_indices)
-
-    # Need at least 2 members to split
-    if m < 2
-        return -1, -Inf, member_indices, Bool[]
-    end
-
-    # Randomly select two seed locs from cluster members.
-    s1 = rand(1:m)
-    member_indices[1], member_indices[s1] = member_indices[s1], member_indices[1]
-    s2 = rand(2:m)
-    member_indices[2], member_indices[s2] = member_indices[s2], member_indices[2]
-    # Canonical ordering of remaining members for reproducible proposal density
-    if m > 2
-        sort!(@view member_indices[3:m])
-    end
-
-    # Allocate new slot
-    new_slot = _find_inactive_slot(state)
-
-    # Seeds: position 1 → A (stays), position 2 → B (new)
-    is_in_b = falses(m)
-    is_in_b[2] = true
-
-    cs_a = add_loc(empty_cluster(loc_precs), loc_precs[member_indices[1]])
-    cs_b = add_loc(empty_cluster(loc_precs), loc_precs[member_indices[2]])
-    log_q = 0.0
-
-    # Sequential allocation for remaining members (launch state)
-    for idx in 3:m
-        loc_idx = member_indices[idx]
-        lp = loc_precs[loc_idx]
-
-        # Predictive-only allocation (no DM weighting)
-        log_pred_a = spatial_pred(cs_a, lp, sp)
-        log_pred_b = spatial_pred(cs_b, lp, sp)
-
-        max_lp = max(log_pred_a, log_pred_b)
-        p_b = exp(log_pred_b - max_lp) / (exp(log_pred_a - max_lp) + exp(log_pred_b - max_lp))
-        p_b = clamp(p_b, 1e-300, 1.0 - 1e-300)
-
-        # Sample
-        if rand() < p_b
-            cs_b = add_loc(cs_b, lp)
-            is_in_b[idx] = true
-            log_q += log(p_b)
-        else
-            cs_a = add_loc(cs_a, lp)
-            log_q += log(1.0 - p_b)
-        end
-    end
-
-    # Restricted Gibbs scans (Jain-Neal improvement)
-    if n_restricted_scans > 0
-        # Intermediate scans: improve allocation without tracking density
-        for _ in 1:(n_restricted_scans - 1)
-            cs_a, cs_b, _ = _restricted_gibbs_sweep!(is_in_b, cs_a, cs_b,
-                member_indices, loc_precs, sp, γ, false, state.allocation)
-        end
-        # Final scan: sample new allocation + track density
-        # This density REPLACES the sequential allocation density
-        cs_a, cs_b, log_q = _restricted_gibbs_sweep!(is_in_b, cs_a, cs_b,
-            member_indices, loc_precs, sp, γ, true, state.allocation)
-    end
-
-    # Apply the allocation to the state
-    # Rebuild parent (A) from scratch, build new (B)
-    state.clusters[parent_slot] = zero(eltype(state.clusters))
-    new_cs = zero(eltype(state.clusters))
-    @inbounds for idx in 1:m
-        loc_idx = member_indices[idx]
-        lp = loc_precs[loc_idx]
-        if is_in_b[idx]
-            new_cs = add_loc(new_cs, lp)
-            state.assignments[loc_idx] = Int16(new_slot)
-        else
-            state.clusters[parent_slot] = add_loc(state.clusters[parent_slot], lp)
-        end
-    end
-    _activate_cluster!(state, new_slot, new_cs)
-
-    return new_slot, log_q, member_indices, is_in_b
+    return i, 0
 end
 
+# One split/merge attempt per this many emitters expected in the piece. An attempt starts at a
+# random localization, so a wrongly split emitter among K gets about n_attempts/2K offers of a
+# merge per selection: about 25 in the 500 selections of a default burn-in, whatever K is.
+# Simulated pieces of 40 to 100 emitters settled as well with 5, 10 and 20 here.
+const _EMITTERS_PER_SM_ATTEMPT = 10
+
 """
-    propose_split_merge!(state, locs, μ, shape, ρ; n_restricted_scans=0) -> (Bool, Symbol)
+    _n_split_merge(n_locs, μ) -> Int
 
-RJMCMC split/merge with |ΔK|=1 proposals and computable proposal densities.
+Split/merge attempts per split/merge selection: one per $(_EMITTERS_PER_SM_ATTEMPT) emitters
+expected in the piece (`n_locs / μ`), at least one. It depends on μ, which these moves hold
+fixed, and never on the grouping: a number that followed the current K would change the target.
+"""
+_n_split_merge(n_locs::Int, μ::Float64) =
+    max(1, round(Int, n_locs / (_EMITTERS_PER_SM_ATTEMPT * μ)))
 
-1. Randomly choose split (K→K+1) or merge (K→K-1) with equal probability.
-   Boundary: K=1 always split, K≥N always merge.
-2. Execute one split or merge with Jain-Neal restricted Gibbs scans.
-3. Accept/reject with full MH ratio:
+"""
+    propose_split_merge!(state, locs, μ, shape, ρ; n_restricted_scans=5) -> (Bool, Symbol)
 
-   log α = Δ_spatial + Δ_partition + Δ_proposal + Δ_count + Δ_K_prior + Δ_move_type
+Split/merge move with |ΔK| = 1 (Jain & Neal 2004) on two neighboring localizations.
 
-For FlatSpatial, the legacy Poisson(ρA) K prior contributes
-Δ_K_prior = log_prior_k_poisson(K',ρ,A) - log_prior_k_poisson(K,ρ,A).
-For LocmixSpatial, Δ_K_prior = 0 because the documented locmix target has no
-separate K prior.
+1. Draw two neighbors `i`, `j` ([`_neighbor_pair`](@ref)). In the same cluster: split it, with
+   `i` and `j` as the seeds of the two parts. In different clusters: merge the two.
+2. Launch: allocate the other members between the seeds one after another, then
+   `n_restricted_scans - 1` restricted Gibbs scans. A split takes one more scan as its
+   proposal; a merge needs the density of that scan reaching the present two clusters.
+3. Accept/reject. For a split
+
+   log α = Δ_spatial + Δ_partition + Δ_count + Δ_K_prior + Δ_Kfac - log(density of the scan)
+
+   and for the merge that undoes it, minus the same sum.
+
+The pair decides between split and merge and is as likely before the move as after it, so
+neither the choice of the pair nor of the direction enters the ratio. Choosing neighbors
+matters: with a pair of clusters drawn from all K(K-1)/2, a wrongly split emitter was offered
+its merge about twice in K² merge attempts.
 
 Returns (accepted, move_type) where move_type is :split or :merge.
 """
@@ -778,220 +907,86 @@ function propose_split_merge!(state::CollapsedState,
                                n_restricted_scans::Int = 5)
     N = length(locs)
     N < 2 && return false, :split
-    K = state.n_active
-    A = spatial_area(state.spatial)
+    i, j = _neighbor_pair(locs)
+    j == 0 && return false, :split
 
-    # Choose split or merge with boundary handling
-    # b_K = P(proposing split at K), d_K = P(proposing merge at K)
-    if K <= 1
-        do_split = true
-        b_K = 1.0
-    elseif K >= N
-        do_split = false
-        b_K = 0.0
-    else
-        do_split = rand() < 0.5
-        b_K = 0.5
+    slot_a = state.assignments[i]
+    slot_b = state.assignments[j]
+    do_split = slot_a == slot_b
+    move_type = do_split ? :split : :merge
+
+    loc_precs = state._loc_precs
+    sp = state.spatial
+    am = state.allocation
+    γ = dm_gamma(am, Float64(shape))
+
+    # The seeds first, then the other members in index order: the same list in both directions.
+    members = [i, j]
+    @inbounds for l in 1:N
+        z = state.assignments[l]
+        (z == slot_a) | (z == slot_b) || continue
+        (l == i || l == j) || push!(members, l)
     end
-    d_K = 1.0 - b_K
 
-    # Save state for potential rollback
-    _save_rollback!(state)
-    old_n_active = K
-    old_len = length(state.clusters)
+    launch, launch_a, launch_b = _sample_sequential_launch(members, loc_precs, sp, γ)
+    for _ in 1:(n_restricted_scans - 1)
+        launch_a, launch_b, _ = _restricted_gibbs_sweep!(launch, launch_a, launch_b,
+            members, loc_precs, sp, γ, false, am)
+    end
 
-    γ = dm_gamma(state.allocation, Float64(shape))
+    # in_b: the two-cluster side of the move, proposed by a split and undone by a merge.
+    # log_q: the density with which a split produces it.
+    if do_split
+        in_b = launch
+        log_q = if n_restricted_scans > 0
+            _restricted_gibbs_sweep!(in_b, launch_a, launch_b,
+                members, loc_precs, sp, γ, true, am)[3]
+        else
+            _log_sequential_allocation(members, in_b, loc_precs, sp, γ)
+        end
+    else
+        in_b = BitVector(state.assignments[l] == slot_b for l in members)
+        log_q = if n_restricted_scans > 0
+            _restricted_gibbs_transition_density(launch, in_b, launch_a, launch_b,
+                members, loc_precs, sp, γ, am)
+        else
+            _log_sequential_allocation(members, in_b, loc_precs, sp, γ)
+        end
+    end
 
-    # Compute target density components BEFORE the move
-    lml_before = _total_spatial_lml(state)
-    dm_before = partition_prior(state.allocation, state, N, shape)
+    # Statistics of the three clusters involved, summed from their members (no drift).
+    cs_a = cs_b = cs_ab = empty_cluster(loc_precs)
+    @inbounds for (q, l) in enumerate(members)
+        lp = loc_precs[l]
+        cs_ab = add_loc(cs_ab, lp)
+        if in_b[q]
+            cs_b = add_loc(cs_b, lp)
+        else
+            cs_a = add_loc(cs_a, lp)
+        end
+    end
 
-    log_q_fwd = 0.0  # log forward structural proposal density
-    log_q_rev = 0.0  # log reverse structural proposal density
+    # log of the MH ratio for the split, from K₁ clusters to K₁ + 1; a merge inverts it.
+    K₁ = do_split ? state.n_active : state.n_active - 1
+    log_split = _log_target_split(state, N, μ, shape, ρ, K₁, cs_ab, cs_a, cs_b) - log_q
+    log_α = do_split ? log_split : -log_split
+    (log_α >= 0 || rand() < exp(log_α)) || return false, move_type
 
     if do_split
-        K_new = K + 1
-        move_type = :split
-
-        # Select cluster uniformly at random
-        target_slot = 0
-        count = 0
-        r = rand(1:K)
-        @inbounds for j in eachindex(state.active)
-            if state.active[j]
-                count += 1
-                if count == r
-                    target_slot = j
-                    break
-                end
-            end
+        new_slot = _find_inactive_slot(state)
+        @inbounds for (q, l) in enumerate(members)
+            in_b[q] && (state.assignments[l] = Int16(new_slot))
         end
-
-        # Forward: select (1/K) + split allocation
-        log_q_fwd = -log(Float64(K))
-
-        _, log_q_alloc, member_indices, is_in_b = _do_sequential_split!(
-            state, target_slot, locs, γ;
-            n_restricted_scans = n_restricted_scans)
-
-        if log_q_alloc == -Inf
-            # Can't split (cluster too small)
-            _restore_rollback!(state, old_n_active, old_len)
-            return false, :split
-        end
-        log_q_fwd += log_q_alloc
-
-        # Reverse: uniform pair selection from K+1 clusters
-        log_q_rev = -log(Float64(K_new * (K_new - 1)) / 2.0)
-
-        # Birth/death rate correction: d_{K+1} / b_K
-        d_K_new = K_new >= N ? 1.0 : 0.5
-        Δ_move_type = log(d_K_new) - log(b_K)
+        state.clusters[slot_a] = cs_a
+        _activate_cluster!(state, new_slot, cs_b)
     else
-        K_new = K - 1
-        move_type = :merge
-
-        # Select pair uniformly at random
-        n_pairs = K * (K - 1) ÷ 2
-        pair_idx = rand(1:n_pairs)
-        log_q_fwd = -log(Float64(n_pairs))
-
-        # Enumerate active slots to find the selected pair
-        slot_a, slot_b = 0, 0
-        pair_count = 0
-        @inbounds for j1 in eachindex(state.active)
-            state.active[j1] || continue
-            for j2 in (j1+1):length(state.active)
-                state.active[j2] || continue
-                pair_count += 1
-                if pair_count == pair_idx
-                    slot_a, slot_b = j1, j2
-                    break
-                end
-            end
-            slot_b > 0 && break
+        @inbounds for (q, l) in enumerate(members)
+            in_b[q] && (state.assignments[l] = slot_a)
         end
-
-        # Collect all members of both clusters (sorted by loc index)
-        member_indices = Int[]
-        @inbounds for loc_idx in 1:N
-            a = state.assignments[loc_idx]
-            if a == slot_a || a == slot_b
-                push!(member_indices, loc_idx)
-            end
-        end
-        m_merge = length(member_indices)
-
-        # Random seed selection matching the split's RJMCMC bijection.
-        # Seed density 1/(m(m-1)) appears in both split and merge proposals
-        # as auxiliary variables and cancels in the MH ratio.
-        s1 = rand(1:m_merge)
-        member_indices[1], member_indices[s1] = member_indices[s1], member_indices[1]
-        s2 = rand(2:m_merge)
-        member_indices[2], member_indices[s2] = member_indices[s2], member_indices[2]
-        if m_merge > 2
-            sort!(@view member_indices[3:m_merge])
-        end
-
-        # is_in_b relative to sub-cluster labels:
-        # member[i] goes to sub-B iff in same original cluster as seed_2
-        seed_b_cluster = state.assignments[member_indices[2]]
-        is_in_b = [state.assignments[member_indices[i]] == seed_b_cluster for i in 1:m_merge]
-
-        sp = state.spatial
-
-        # ---- Fix A: merge detailed-balance seed-compatibility guard ----
-        # The reverse split pins seed1→A, seed2→B, so every reachable reverse-split
-        # allocation has seed1 in A (is_in_b[1] == false). The merge draws its two seeds
-        # uniformly with NO one-per-cluster constraint, so both can land in the SAME
-        # pre-merge cluster; then is_in_b[1] == true and the true reverse-split density is
-        # ZERO. _restricted_gibbs_transition_density / _log_sequential_allocation only scan
-        # members 3:m (never the seeds) and would fabricate a POSITIVE reverse density —
-        # a DB violation that lets un-splittable merges accept (over-merge → K biased down).
-        # Guard here so incompatible seeds auto-reject (log_q_rev = -Inf → log_α = -Inf).
-        # Do NOT "optimize" this into resample-seeds-until-compatible: that changes the
-        # seed law 1/(m(m-1)) → 1/(2 n_A n_B) and silently re-breaks DB.
-        # Compute reverse (split) allocation density
-        if is_in_b[1]
-            log_q_alloc_rev = -Inf
-        elseif n_restricted_scans > 0
-            # Jain-Neal: launch → intermediate scans → transition density to current
-            # 1. Sample a launch state via sequential allocation from merged cluster
-            launch_is_in_b, launch_cs_a, launch_cs_b = _sample_sequential_launch(
-                member_indices, state._loc_precs, sp, γ)
-
-            # 2. Run intermediate restricted Gibbs scans on the launch state
-            for _ in 1:(n_restricted_scans - 1)
-                launch_cs_a, launch_cs_b, _ = _restricted_gibbs_sweep!(
-                    launch_is_in_b, launch_cs_a, launch_cs_b,
-                    member_indices, state._loc_precs, sp, γ, false,
-                    state.allocation)
-            end
-
-            # 3. Compute transition density: one Gibbs sweep from intermediate → current
-            log_q_alloc_rev = _restricted_gibbs_transition_density(
-                launch_is_in_b, is_in_b,
-                launch_cs_a, launch_cs_b,
-                member_indices, state._loc_precs, sp, γ,
-                state.allocation)
-        else
-            # No restricted Gibbs: use sequential allocation density (Round 3 behavior)
-            log_q_alloc_rev = _log_sequential_allocation(
-                member_indices, is_in_b, state._loc_precs, sp, γ)
-        end
-
-        # Reverse: select cluster + allocation density (seed density cancels)
-        log_q_rev = -log(Float64(K_new)) + log_q_alloc_rev
-
-        # Execute the merge: move all locs from slot_b into slot_a
-        @inbounds for loc_idx in 1:N
-            if state.assignments[loc_idx] == slot_b
-                lp = state._loc_precs[loc_idx]
-                state.clusters[slot_b] = remove_loc(state.clusters[slot_b], lp)
-                state.clusters[slot_a] = add_loc(state.clusters[slot_a], lp)
-                state.assignments[loc_idx] = Int16(slot_a)
-            end
-        end
+        state.clusters[slot_a] = cs_ab
         _deactivate_cluster!(state, slot_b)
-
-        # Birth/death rate correction: b_{K-1} / d_K
-        b_K_new = K_new <= 1 ? 1.0 : 0.5
-        Δ_move_type = log(b_K_new) - log(d_K)
     end
-
-    # Compute target density components AFTER the move
-    lml_after = _total_spatial_lml(state)
-
-    Δ_spatial = lml_after - lml_before
-    Δ_partition = partition_prior(state.allocation, state, N, shape) - dm_before
-    Δ_proposal = log_q_rev - log_q_fwd
-    Δ_count = _log_count_posterior(K_new, N, shape, μ) -
-              _log_count_posterior(K, N, shape, μ)
-    # Poisson K prior only contributes under flat spatial (legacy path).
-    # Under locmix, the NegBin count model + DM partition prior fully specify
-    # P(K,z); no separate K prior per docs/math_reference.md.
-    Δ_K_prior = if _uses_poisson_k_prior(state)
-        A = spatial_area(state.spatial)
-        log_prior_k_poisson(K_new, ρ, A) - log_prior_k_poisson(K, ρ, A)
-    else
-        0.0
-    end
-    # ---- K! occupied-label multiplicity correction (K-changing move) ----
-    # The coherent Poisson-emitter posterior over K carries the K! labeling factor that
-    # the canonical (T1) kernel drops; equivalently, this cancels the Poisson K prior's
-    # −log K!. Add +[log K_new! − log K!]  (= +log(K+1) for split, −log(K) for merge).
-    # Gated on the Poisson K prior; :locmix (pK ≡ 1) leaves it out by modeling choice
-    # (K ≤ N, so a K!-weighted :locmix target would still be proper). EXACT at fixed
-    # hyperparameters (no e^{λm} carry-through, which only matters when learning μ/shape/ρ).
-    Δ_Kfac = _uses_poisson_k_prior(state) ? (logfactorial(K_new) - logfactorial(K)) : 0.0
-    log_α = Δ_spatial + Δ_partition + Δ_proposal + Δ_count + Δ_K_prior + Δ_move_type + Δ_Kfac
-
-    if log_α >= 0 || rand() < exp(log_α)
-        return true, move_type
-    else
-        _restore_rollback!(state, old_n_active, old_len)
-        return false, move_type
-    end
+    return true, move_type
 end
 
 # ============================================================================
@@ -999,19 +994,38 @@ end
 # ============================================================================
 
 """
+    _log_total_weight!(cache, n, state, lp, ref, log_w_ref) -> (n_near, total, log_total)
+
+Weigh the near ones of the first `n` listed clusters for the localization `lp`, given entry
+`ref` and its log weight. `log_total` is the log of the summed weights, `total` the sum
+divided by the largest weight.
+"""
+function _log_total_weight!(cache::_ClusterCache, n::Int, state::CollapsedState,
+                            lp::AbstractLocPrecision, ref::Int, log_w_ref::Float64)
+    n_near = _near_clusters!(cache, n, lp, ref, log_w_ref)
+    @inbounds for q in 1:n_near
+        i = cache.near[q]
+        cache.log_weight[q] = i == ref ? log_w_ref :
+            spatial_pred(state.clusters[cache.slots[i]], lp, state.spatial)
+    end
+    largest, total = _relative_weights!(cache, n_near)
+    return n_near, total, largest + log(total)
+end
+
+"""
     propose_birth_death!(state, locs, μ, shape, ρ) -> (Bool, Symbol)
 
 Birth/death move for incremental K-mixing.
 
 Birth (K → K+1): pick a random non-sole-occupant loc, detach it as a singleton.
-Death (K → K-1): pick a random singleton, absorb it into a cluster via
-DM-weighted predictive.
+Death (K → K-1): pick a random singleton, absorb it into a cluster with probability
+proportional to its predictive there.
 
 MH acceptance:
-  log α = Δ_spatial + Δ_partition + Δ_proposal + Δ_count + Δ_K_prior
+  log α = Δ_spatial + Δ_partition + Δ_count + Δ_K_prior + Δ_proposal
 
-The Poisson(ρA) K prior contributes only under FlatSpatial. Under LocmixSpatial
-the count model and allocation prior define P(K,z), so Δ_K_prior = 0.
+The target terms involve only the two clusters touched (`_log_target_split`). The state is
+changed on acceptance only.
 
 Returns (accepted, move_type) where move_type is :birth or :death.
 """
@@ -1020,15 +1034,15 @@ function propose_birth_death!(state::CollapsedState,
                                μ::Float64, shape::Float64, ρ::Float64)
     N = length(locs)
     K = state.n_active
-    γ = dm_gamma(state.allocation, Float64(shape))
     loc_precs = state._loc_precs
+    clusters = state.clusters
     sp = state.spatial
-    A = spatial_area(sp)
+    cache = state._cache
 
     # Count singletons (clusters with n=1)
     n_singletons = 0
     @inbounds for j in eachindex(state.active)
-        if state.active[j] && state.clusters[j].n == 1
+        if state.active[j] && clusters[j].n == 1
             n_singletons += 1
         end
     end
@@ -1045,21 +1059,7 @@ function propose_birth_death!(state::CollapsedState,
     p_birth = can_birth && can_death ? 0.5 :
               can_birth              ? 1.0 : 0.0
 
-    do_birth = rand() < p_birth
-
-    _save_rollback!(state)
-    old_n_active = K
-    old_len = length(state.clusters)
-
-    lml_before = _total_spatial_lml(state)
-    dm_before = partition_prior(state.allocation, state, N, shape)
-
-    log_q_fwd = 0.0
-    log_q_rev = 0.0
-    K_new = do_birth ? K + 1 : K - 1
-    move_type = do_birth ? :birth : :death
-
-    if do_birth
+    if rand() < p_birth
         # === BIRTH: K → K+1 ===
         # Pick random non-sole-occupant loc
         target = rand(1:n_eligible)
@@ -1067,7 +1067,7 @@ function propose_birth_death!(state::CollapsedState,
         cnt = 0
         @inbounds for loc_idx in 1:N
             c = Int(state.assignments[loc_idx])
-            if c > 0 && state.active[c] && state.clusters[c].n > 1
+            if c > 0 && state.active[c] && clusters[c].n > 1
                 cnt += 1
                 if cnt == target
                     chosen_loc = loc_idx
@@ -1076,60 +1076,38 @@ function propose_birth_death!(state::CollapsedState,
             end
         end
 
-        old_cluster = Int(state.assignments[chosen_loc])
+        old_slot = Int(state.assignments[chosen_loc])
         lp = loc_precs[chosen_loc]
-
-        # Execute: detach loc as singleton
-        state.clusters[old_cluster] = remove_loc(state.clusters[old_cluster], lp)
-        new_slot = _find_inactive_slot(state)
-        _activate_cluster!(state, new_slot, add_loc(empty_cluster(loc_precs), lp))
-        state.assignments[chosen_loc] = Int16(new_slot)
+        whole = clusters[old_slot]
+        rest = remove_loc(whole, lp)
+        single = add_loc(empty_cluster(loc_precs), lp)
 
         # Forward density: p_birth × (1/N_eligible)
         log_q_fwd = log(p_birth) - log(Float64(n_eligible))
 
-        # Reverse density: death from state x'
-        # Count singletons in x'
-        n_sing_x = n_singletons + 1  # new singleton
-        if state.clusters[old_cluster].n == 1
-            n_sing_x += 1  # old cluster also became singleton
-        end
-
-        # Death feasibility in x'
-        can_d = n_sing_x > 0 && K_new > 1
-        can_b = (N - n_sing_x) > 0 && K_new < N
-        p_death_x = can_d && can_b ? 0.5 : can_d ? 1.0 : 0.0
+        # Reverse density: death from state x', where the loc is a singleton
+        n_sing_x = n_singletons + 1 + (rest.n == 1)
+        can_b = (N - n_sing_x) > 0 && K + 1 < N
+        p_death_x = can_b ? 0.5 : 1.0
 
         # Predictive-only absorb weights (must match death forward proposal;
         # DM contribution enters via Δ_partition in MH acceptance)
-        log_probs = state._log_probs
-        dest_count = 0
-        log_w_dest = -Inf
-        @inbounds for j in eachindex(state.active)
-            if state.active[j] && j != new_slot
-                dest_count += 1
-                cs = state.clusters[j]
-                log_probs[dest_count] = spatial_pred(cs, lp, sp)
-                if j == old_cluster
-                    log_w_dest = log_probs[dest_count]
-                end
-            end
-        end
+        n = _list_clusters!(cache, state)
+        old = cache.entry[old_slot]
+        _set_bound!(cache, old, rest, sp)
+        log_w_back = spatial_pred(rest, lp, sp)
+        _, _, log_total = _log_total_weight!(cache, n, state, lp, old, log_w_back)
+        log_q_rev = log(p_death_x) - log(Float64(n_sing_x)) + log_w_back - log_total
 
-        # log-sum-exp
-        max_lw = log_probs[1]
-        @inbounds for i in 2:dest_count
-            if log_probs[i] > max_lw; max_lw = log_probs[i]; end
-        end
-        lse = 0.0
-        @inbounds for i in 1:dest_count
-            lse += exp(log_probs[i] - max_lw)
-        end
-        log_sum = max_lw + log(lse)
+        log_α = _log_target_split(state, N, μ, shape, ρ, K, whole, rest, single) +
+                log_q_rev - log_q_fwd
+        (log_α >= 0 || rand() < exp(log_α)) || return false, :birth
 
-        log_q_rev = log(p_death_x) - log(Float64(n_sing_x)) +
-                    log_w_dest - log_sum
-
+        clusters[old_slot] = rest
+        new_slot = _find_inactive_slot(state)
+        _activate_cluster!(state, new_slot, single)
+        state.assignments[chosen_loc] = Int16(new_slot)
+        return true, :birth
     else
         # === DEATH: K → K-1 ===
         # Pick random singleton
@@ -1137,7 +1115,7 @@ function propose_birth_death!(state::CollapsedState,
         singleton_slot = 0
         cnt = 0
         @inbounds for j in eachindex(state.active)
-            if state.active[j] && state.clusters[j].n == 1
+            if state.active[j] && clusters[j].n == 1
                 cnt += 1
                 if cnt == target
                     singleton_slot = j
@@ -1154,102 +1132,36 @@ function propose_birth_death!(state::CollapsedState,
                 break
             end
         end
-
         lp = loc_precs[chosen_loc]
 
         # Predictive-only destination weights (DM enters via Δ_partition in MH)
-        log_probs = state._log_probs
-        dest_slots = state._active_slots  # reuse buffer
-        dest_count = 0
-        @inbounds for j in eachindex(state.active)
-            if state.active[j] && j != singleton_slot
-                dest_count += 1
-                cs = state.clusters[j]
-                log_probs[dest_count] = spatial_pred(cs, lp, sp)
-                dest_slots[dest_count] = j
-            end
-        end
-
-        if dest_count == 0
-            _restore_rollback!(state, old_n_active, old_len)
-            return false, :death
-        end
-
-        # log-sum-exp + sample
-        max_lw = log_probs[1]
-        @inbounds for i in 2:dest_count
-            if log_probs[i] > max_lw; max_lw = log_probs[i]; end
-        end
-        total = 0.0
-        @inbounds for i in 1:dest_count
-            total += exp(log_probs[i] - max_lw)
-        end
-        log_sum = max_lw + log(total)
-        inv_total = 1.0 / total
-
-        u = rand()
-        cumsum_p = 0.0
-        chosen_dest = dest_count
-        @inbounds for i in 1:dest_count
-            cumsum_p += exp(log_probs[i] - max_lw) * inv_total
-            if u < cumsum_p
-                chosen_dest = i
-                break
-            end
-        end
-        dest_slot = dest_slots[chosen_dest]
+        n = _list_clusters!(cache, state, singleton_slot)
+        ref = _nearest_cluster(cache, n, lp)
+        log_w_ref = spatial_pred(clusters[cache.slots[ref]], lp, sp)
+        n_near, total, log_total = _log_total_weight!(cache, n, state, lp, ref, log_w_ref)
+        q = _draw_near(cache, n_near, total)
+        dest_slot = cache.slots[cache.near[q]]
+        dest = clusters[dest_slot]
+        joined = add_loc(dest, lp)
 
         # Forward density: p_death × (1/n_singletons) × w(dest)/Σw
         log_q_fwd = log(1.0 - p_birth) - log(Float64(n_singletons)) +
-                    log_probs[chosen_dest] - log_sum
-
-        # Execute death
-        state.clusters[singleton_slot] = remove_loc(state.clusters[singleton_slot], lp)
-        _deactivate_cluster!(state, singleton_slot)
-        state.clusters[dest_slot] = add_loc(state.clusters[dest_slot], lp)
-        state.assignments[chosen_loc] = Int16(dest_slot)
+                    cache.log_weight[q] - log_total
 
         # Reverse density: birth from state x'
-        n_sing_x = 0
-        @inbounds for j in eachindex(state.active)
-            if state.active[j] && state.clusters[j].n == 1
-                n_sing_x += 1
-            end
-        end
+        n_sing_x = n_singletons - 1 - (dest.n == 1)
         n_elig_x = N - n_sing_x
-
-        can_b = n_elig_x > 0 && K_new < N
-        can_d = n_sing_x > 0 && K_new > 1
-        p_birth_x = can_b && can_d ? 0.5 : can_b ? 1.0 : 0.0
-
+        can_d = n_sing_x > 0 && K - 1 > 1
+        p_birth_x = can_d ? 0.5 : 1.0          # the joined cluster can always lose a loc
         log_q_rev = log(p_birth_x) - log(Float64(n_elig_x))
-    end
 
-    # Post-move target densities
-    lml_after = _total_spatial_lml(state)
+        log_α = log_q_rev - log_q_fwd -
+                _log_target_split(state, N, μ, shape, ρ, K - 1, joined, dest, clusters[singleton_slot])
+        (log_α >= 0 || rand() < exp(log_α)) || return false, :death
 
-    Δ_spatial = lml_after - lml_before
-    Δ_partition = partition_prior(state.allocation, state, N, shape) - dm_before
-    Δ_proposal = log_q_rev - log_q_fwd
-    Δ_count = _log_count_posterior(K_new, N, shape, μ) -
-              _log_count_posterior(K, N, shape, μ)
-    # K prior gated on spatial model (only under :flat legacy path)
-    Δ_K_prior = if _uses_poisson_k_prior(state)
-        log_prior_k_poisson(K_new, ρ, A) - log_prior_k_poisson(K, ρ, A)
-    else
-        0.0
-    end
-
-    # ---- K! occupied-label multiplicity correction (K-changing move) ----
-    # Same term as split/merge: +[log K_new! − log K!] = +log(K+1) for birth, −log(K)
-    # for death. Gated on the Poisson K prior; exact at fixed hyperparameters.
-    Δ_Kfac = _uses_poisson_k_prior(state) ? (logfactorial(K_new) - logfactorial(K)) : 0.0
-    log_α = Δ_spatial + Δ_partition + Δ_proposal + Δ_count + Δ_K_prior + Δ_Kfac
-
-    if log_α >= 0 || rand() < exp(log_α)
-        return true, move_type
-    else
-        _restore_rollback!(state, old_n_active, old_len)
-        return false, move_type
+        _deactivate_cluster!(state, singleton_slot)
+        clusters[dest_slot] = joined
+        state.assignments[chosen_loc] = Int16(dest_slot)
+        return true, :death
     end
 end

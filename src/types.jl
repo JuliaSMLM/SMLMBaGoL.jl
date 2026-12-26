@@ -13,11 +13,11 @@ struct BaGoLDiagnostics
     acceptance_rates::Dict{Symbol, Float64}
     final_μ::Float64
     final_shape::Float64
-    final_ρ::Float64            # emitter density (emitters per μm²)
+    final_ρ::Float64            # emitter density (emitters per μm²); NaN when the target has none (:locmix)
     n_partitions::Int  # 1 for non-partitioned runs
     cluster_sizes::Vector{Int}  # active cluster sizes from final state (what Gamma was fit to)
-    partition_k::Vector{Int}    # emitters found per partition (from MAP-N extraction)
-    partition_ids::Vector{Int}  # partition in which each localization is core (0 = unassigned)
+    partition_k::Vector{Int}    # emitters returned per partition (sums to n_emitters)
+    partition_ids::Vector{Int}  # partition in which each localization is core (0 = unassigned, such as a failed fit)
     # Σ over recorded iterations of each cluster's posterior density integrated over each pixel
     # (emitters per pixel; ÷ (n_iterations − burn_in) for the expected count per pixel)
     posterior_image::Union{Nothing, NamedTuple{(:image, :edges_x, :edges_y, :pixel_size), Tuple{Matrix{Float64}, Vector{Float64}, Vector{Float64}, Float64}}}
@@ -35,11 +35,40 @@ struct BaGoLDiagnostics
     # (N×D μm, recovered per-emitter v̂), `axis_mean`, `axis_std` (length-D μm). The
     # plot_report velocity histogram and the summary mean±std read this.
     motion::Union{Nothing, NamedTuple}
+    # The field's emitter count at each recorded iteration, clusters weighted by core fraction
+    # (unrounded; its histogram is posterior_k). `count_rhat` compares it between runs.
+    count_trace::Vector{Float64}
 end
 
 # ============================================================================
 # Collapsed Gibbs sampler types
 # ============================================================================
+
+"""
+    _ClusterCache
+
+Workspace of the allocation sweep and of birth/death: one entry per active cluster in slot
+order, entry `i` for the cluster in slot `slots[i]`. A move fills what it uses when it starts
+and keeps it current while it runs. Nothing is carried from one move to the next, so code
+that changes a state's clusters directly cannot leave a stale entry behind.
+"""
+struct _ClusterCache
+    slots::Vector{Int}              # cluster slot of entry i
+    entry::Vector{Int}              # entry of a cluster slot (the inverse of `slots`)
+    log_ml::Vector{Float64}         # the cluster's `spatial_ml` (sweep only)
+    # Bounds that rule out far clusters, from `_position_bound`
+    x::Vector{Float64}              # posterior mean (μm)
+    y::Vector{Float64}
+    spread::Vector{Float64}         # at least the largest x-y variance of that position (μm²)
+    headroom::Vector{Float64}       # at least the gain in log prior density a localization can bring
+    # The clusters not ruled out for one localization, and their weights
+    near::Vector{Int}               # entries, ascending
+    log_ml_with::Vector{Float64}    # `spatial_ml` with the localization added (sweep only)
+    log_weight::Vector{Float64}     # log predictive of the localization
+    weight::Vector{Float64}         # the same divided by the largest, not logged
+end
+_ClusterCache() = _ClusterCache(Int[], Int[], (Float64[] for _ in 1:5)..., Int[],
+                                (Float64[] for _ in 1:3)...)
 
 """
     CollapsedState
@@ -49,8 +78,8 @@ MCMC state for the collapsed Gibbs sampler. Stores only assignments
 from ClusterStats sufficient statistics.
 
 Cluster slots are pre-allocated and reused via the `active` bitvector.
-Workspace buffers (`_perm`, `_active_slots`, `_log_probs`, `_rollback_*`)
-are pre-allocated for zero-allocation hot-path operation.
+The workspace buffers `_perm` and `_cache` are reused by the moves: a sweep allocates only when
+`_cache` has to grow, for the first time or for more clusters than before.
 """
 mutable struct CollapsedState{S<:AbstractSpatialModel, A<:AbstractAllocationModel, CS<:AbstractClusterStats, LP<:AbstractLocPrecision}
     assignments::Vector{Int16}      # assignments[i] = cluster label for loc i
@@ -64,14 +93,16 @@ mutable struct CollapsedState{S<:AbstractSpatialModel, A<:AbstractAllocationMode
     # Precomputed loc precisions (computed once, locs don't change)
     _loc_precs::Vector{LP}          # concrete LocPrecision{D,L}
 
-    # Workspace buffers (pre-allocated, reused across iterations)
+    # Workspace buffers (reused across iterations)
     _perm::Vector{Int}              # Permutation for Gibbs sweep
-    _active_slots::Vector{Int}      # Active cluster indices
-    _log_probs::Vector{Float64}     # Log probabilities for categorical
-    _rollback_assignments::Vector{Int16}  # Rollback buffer for MH moves
-    _rollback_clusters::Vector{CS}
-    _rollback_active::BitVector
+    _cache::_ClusterCache
 end
+
+# With an empty workspace and the active slots counted.
+CollapsedState(assignments, clusters, active, spatial, allocation, use_poisson_k_prior, loc_precs) =
+    CollapsedState(assignments, clusters, active, count(active), spatial, allocation,
+                   use_poisson_k_prior, loc_precs, collect(1:length(assignments)),
+                   _ClusterCache())
 
 """
     BaGoLResult

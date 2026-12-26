@@ -35,6 +35,8 @@ Resolution is `pixel_size` nm per output pixel (default `1.0`). Alternatively pa
 (camera-pixel relative, like SMLMRender's `zoom`): output pixels are
 `camera_pixel_size / zoom` nm, so e.g. `zoom=50` renders at 50× the camera sampling. When
 `zoom` is given it overrides `pixel_size`.
+
+Failed fits (an infinite σ_x or σ_y) are left out, with a warning.
 """
 function SMLMBaGoL.render_report(
     locs_smld::SMLMData.SMLD,
@@ -52,6 +54,16 @@ function SMLMBaGoL.render_report(
     force_se_adjust::Bool = false
 )
     mkpath(output_dir)
+
+    # Failed fits have no width to draw
+    rows = SMLMBaGoL._rows_without_failed_fits(locs_smld.emitters, "render_report")
+    if rows !== nothing
+        n = length(locs_smld.emitters)
+        length(partition_ids) == n && (partition_ids = partition_ids[rows])
+        τx, τy = SMLMBaGoL._resolve_tau(se_adjust, n)
+        se_adjust = (τx[rows], τy[rows])
+        locs_smld = SMLMBaGoL._smld_rows(locs_smld, rows)
+    end
 
     # When se_adjust is in effect, draw the localization ellipses at the σ BaGoL
     # actually used (σ² + τ²) so circle diameters reflect the correction. No-op

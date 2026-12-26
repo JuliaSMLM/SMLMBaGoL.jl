@@ -1,6 +1,6 @@
 name = "SMLMBaGoL"
 uuid = "70c4bcd9-ed9a-43d6-baf8-7d0db1eb70ee"
-version = "0.5.0-DEV"
+version = "0.5.0"
 authors = ["klidke@unm.edu"]
 
 [deps]
@@ -43,10 +43,11 @@ Statistics = "1"
 julia = "1.10"
 
 [extras]
+Logging = "56ddb016-857b-54e1-b83d-db4d58db5568"
 Pkg = "44cfe95a-1eb2-52ea-b672-e2afdf69b78f"
 SMLMSim = "5a0a87e4-02d4-41f5-bf26-b8c94c784a04"
 TOML = "fa267f1f-6049-4f14-aa54-33bafae1ed76"
 Test = "8dfed614-e22c-5e08-85e1-65c5234f0b40"
 
 [targets]
-test = ["Pkg", "SMLMSim", "TOML", "Test"]
+test = ["Logging", "Pkg", "SMLMSim", "TOML", "Test"]

@@ -37,7 +37,8 @@ function SMLMBaGoL.plot_report(report; output_dir::String = "output")
     end
 
     if report.has_gt
-        _plot_k_recovery(report, output_dir)
+        # Only where the localizations say which emitter they are from
+        isempty(report.true_partition_k) || _plot_k_recovery(report, output_dir)
         if !isnan(report.calibration.scale_factor)
             _plot_calibration(report, output_dir)
         end
@@ -280,28 +281,18 @@ function _plot_nn_distances(report, output_dir)
 end
 
 function _plot_k_recovery(report, output_dir)
-    pk = report.partition_k
-    isempty(pk) && return
-    n_parts = length(pk)
-
-    # For n-mer grids: K_true per partition = total true / n_partitions
-    # (assumes equal-size clusters, one per partition)
-    k_true_per_part = n_parts > 0 ? report.k_true / n_parts : 0
-    n_correct = count(==(round(Int, k_true_per_part)), pk)
-    pct = round(100 * n_correct / n_parts, digits=0)
+    excess = report.partition_k .- report.true_partition_k
+    n_parts = length(excess)
+    n_correct = count(iszero, excess)
+    pct = round(Int, 100 * n_correct / n_parts)
 
     fig = Figure(size=(500, 350))
-    ax = Axis(fig[1, 1], xlabel="Emitters found per partition", ylabel="Count",
-              title="K recovery: $(Int(pct))% correct ($n_correct/$n_parts)")
-    lo, hi = extrema(pk)
-    counts = zeros(Int, hi - lo + 1)
-    for v in pk; counts[v - lo + 1] += 1; end
-    barplot!(ax, collect(lo:hi), counts; color=:steelblue)
-    if k_true_per_part > 0 && isinteger(k_true_per_part)
-        vlines!(ax, [k_true_per_part]; color=:red, linewidth=2, linestyle=:dash,
-                label="True K/partition = $(Int(k_true_per_part))")
-        axislegend(ax; position=:rt, framevisible=false)
-    end
+    lo, hi = extrema(excess)
+    ax = Axis(fig[1, 1], xlabel="Emitters found minus true emitters, per partition",
+              ylabel="Partitions", title="K recovery: $pct% correct ($n_correct/$n_parts)",
+              xticks=lo:max(1, cld(hi - lo, 10)):hi)
+    barplot!(ax, lo:hi, [count(==(v), excess) for v in lo:hi]; color=:steelblue)
+    vlines!(ax, [0]; color=:red, linewidth=2, linestyle=:dash)
     save(joinpath(output_dir, "k_recovery.png"), fig, px_per_unit=2)
     println("Saved: $(joinpath(output_dir, "k_recovery.png"))")
 end
@@ -312,30 +303,16 @@ function _plot_calibration(report, output_dir)
 
     fig = Figure(size=(900, 400))
 
-    # Panel 1: estimated σ vs actual error
-    emitters = report.emitters
-    n_true = report.k_true
-    # We have mahal_d2 for matched emitters — plot σ_est vs |error|
-    ax1 = Axis(fig[1, 1], xlabel="Estimated σ (nm)", ylabel="Actual error (nm)",
+    # Panel 1: the error each matched emitter's covariance states vs the error it has
+    expected = 1000 .* cal.expected_error
+    actual = 1000 .* cal.actual_error
+    ax1 = Axis(fig[1, 1], xlabel="Expected error √(σx² + σy²) (nm)", ylabel="Actual error (nm)",
                title="Uncertainty calibration", aspect=1)
-    # Reconstruct matched pairs from report data
-    # Use simple proxy: sqrt(σ_x² + σ_y²)/√2 as "estimated σ"
-    sigma_est = Float64[]
-    errors = Float64[]
-    for (d2, e) in zip(cal.mahal_d2, emitters)
-        σ_eff = sqrt(e.σ_x^2 + e.σ_y^2) / sqrt(2) * 1000  # nm
-        # |error| = σ_eff * sqrt(d2) approximately
-        err = σ_eff * sqrt(d2)
-        push!(sigma_est, σ_eff)
-        push!(errors, err)
-    end
-    if !isempty(sigma_est)
-        scatter!(ax1, sigma_est, errors; color=:steelblue, markersize=5)
-        max_val = max(maximum(sigma_est), maximum(errors)) * 1.1
-        lines!(ax1, [0, max_val], [0, max_val]; color=:red, linewidth=1.5,
-               linestyle=:dash, label="y = x")
-        axislegend(ax1; position=:lt, framevisible=false)
-    end
+    scatter!(ax1, expected, actual; color=:steelblue, markersize=5)
+    max_val = max(maximum(expected), maximum(actual)) * 1.1
+    lines!(ax1, [0, max_val], [0, max_val]; color=:red, linewidth=1.5,
+           linestyle=:dash, label="y = x")
+    axislegend(ax1; position=:lt, framevisible=false)
 
     # Panel 2: coverage probability
     ax2 = Axis(fig[1, 2], xlabel="Radius (nσ)", ylabel="Coverage probability",
@@ -587,14 +564,17 @@ function SMLMBaGoL.plot_se_adjust(result; output_dir::String = "output",
     axislegend(ax1, position = :rt, framevisible = false, labelsize = 10)
 
     # Panel 2 — empirical CDF − Rayleigh(1) at τ̂ + SPATIAL-BLOCK bootstrap band
-    # (block = independent unit, NOT raw pairs: a raw-pair band is spuriously tight)
-    ax2 = Axis(fig[1, 2], title = "2. empirical CDF − Rayleigh(1) at τ̂ (block-bootstrap 95%)",
+    # (block = independent unit, NOT raw pairs: a raw-pair band is spuriously tight). Too few
+    # blocks for a confidence interval are too few for the band.
+    with_band = result.n_blocks >= SMLMBaGoL._MIN_CI_TILES
+    ax2 = Axis(fig[1, 2], title = "2. empirical CDF − Rayleigh(1) at τ̂ " *
+                   (with_band ? "(block-bootstrap 95%)" : "(no band: $(result.n_blocks) block(s))"),
                xlabel = "z = d/√(σ²+2τ̂²)", ylabel = "CDF − Rayleigh(1)")
     zgrid = collect(0.05:0.05:4.0)
     ediff(z) = [count(<=(r), z) / length(z) - ray1_cdf(r) for r in zgrid]
     rng = MersenneTwister(seed); boots = Vector{Vector{Float64}}()
-    for _ in 1:n_boot
-        bi = SMLMBaGoL._block_indices(pos, 1.0, rng)
+    for _ in 1:(with_band ? n_boot : 0)
+        bi = SMLMBaGoL._block_indices(pos, dg.block_um, rng)
         isempty(bi) || push!(boots, ediff([d[i] / sqrt(s2[i] + 2τh^2) for i in bi]))
     end
     if !isempty(boots)

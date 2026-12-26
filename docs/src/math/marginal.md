@@ -79,12 +79,13 @@ by comparison.*
 !!! note "Exact integral vs. the production path"
     ``\log P_{\text{locmix}}`` is precomputed on a grid (`log_marginal_likelihood_locmix`).
     The plug-in is exact only in the limit where the prior is flat over the posterior width of
-    ``\boldsymbol\theta``. The exact mixture integral (`log_ml_locmix`) is implemented and used
-    by the diagnostics, but the grid plug-in is the production path.
+    ``\boldsymbol\theta``. The exact mixture integral (`log_ml_locmix`) is implemented for
+    comparison. The sampler and the diagnostics' target both read the grid, so a check of one
+    against the other does not test the grid.
 
 ## Inhomogeneous Poisson process prior (`:ipp`)
 
-`:ipp` is partition-invariant (under the conditions below) and calibrated for dense fields, but under-splits isolated structures (rulers, origami, single-structure fields), where `:locmix` is the better choice.
+`:ipp` is partition-invariant (under the conditions below) and calibrated for dense fields, but can count a structure alone in its field high: up to 13% in simulated grids with spots 5σ apart, within 1% at 10σ. For close spots `:locmix` is the better choice.
 
 `:ipp` models emitters as a marked inhomogeneous Poisson process with intensity
 ``\lambda(\boldsymbol\theta) = \rho\, g(\boldsymbol\theta)``: ``\rho`` is the global emitter

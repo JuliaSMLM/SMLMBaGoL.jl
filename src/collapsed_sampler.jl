@@ -28,24 +28,8 @@ function initialize_collapsed_state(locs::Vector{<:SMLMData.AbstractEmitter},
         cs = add_loc(cs, lp)
     end
 
-    assignments = fill(Int16(1), N)
-    clusters = [cs]
-    active = BitVector([true])
-    n_active = 1
-
-    max_K = max(N, 16)
-    _perm = collect(1:N)
-    _active_slots = Vector{Int}(undef, max_K)
-    _log_probs = Vector{Float64}(undef, max_K + 1)
-    _rollback_assignments = similar(assignments)
-    _rollback_clusters = similar(clusters)
-    _rollback_active = similar(active)
-
-    return CollapsedState(assignments, clusters, active, n_active, sp, am,
-                          use_poisson_k_prior,
-                          _loc_precs,
-                          _perm, _active_slots, _log_probs,
-                          _rollback_assignments, _rollback_clusters, _rollback_active)
+    return CollapsedState(fill(Int16(1), N), [cs], BitVector([true]), sp, am,
+                          use_poisson_k_prior, _loc_precs)
 end
 
 # Backward-compatible: accept UniformSpatialPrior → FlatSpatial
@@ -86,21 +70,8 @@ function initialize_from_assignments(assignments::AbstractVector{<:Integer},
             active[a] = true
         end
     end
-    n_active = count(active)
 
-    max_K = max(N, 16)
-    _perm = collect(1:N)
-    _active_slots = Vector{Int}(undef, max_K)
-    _log_probs = Vector{Float64}(undef, max_K + 1)
-    _rollback_assignments = similar(assign16)
-    _rollback_clusters = similar(clusters)
-    _rollback_active = similar(active)
-
-    return CollapsedState(assign16, clusters, active, n_active, sp, am,
-                          use_poisson_k_prior,
-                          _loc_precs,
-                          _perm, _active_slots, _log_probs,
-                          _rollback_assignments, _rollback_clusters, _rollback_active)
+    return CollapsedState(assign16, clusters, active, sp, am, use_poisson_k_prior, _loc_precs)
 end
 
 """
@@ -116,13 +87,16 @@ Run the collapsed Gibbs sampler on a set of localizations.
 - `initial_assignments=nothing`: Optional initial assignment vector.
   If provided, the chain starts from this state instead of all-in-one.
   Used for diagnostics (transition matrix test, kernel verification).
-- `shape=2.0`: Initial Gamma shape for count distribution
+- `shape=2.0`: Initial Gamma shape for count distribution. A learned shape stays within 0.5 to
+  50, and a start outside is moved to the nearer end.
 - `learn_distribution=true`: Control count distribution learning.
   `true`=learn both μ and shape, `false`=fix both,
   `:mu`=learn μ only (fix shape), `:shape`=learn shape only (fix μ)
 - `learn_rho=true`: Learn Poisson-K emitter density ρ independently of μ/shape.
   (Single chain: ρ ~ Gamma(a + K, 1/(b + A)) with A the chain's own spatial area;
   `run_bagol`'s partitioned update uses the analyzed field area instead.)
+  The prior is Gamma(`ρ_prior_shape`, `ρ_prior_rate`), the rate an area in μm²; `nothing`
+  sets it to 300 times the median σ_x·σ_y of the localizations.
   For fully fixed hyperparameters, set both `learn_distribution=false` and
   `learn_rho=false`.
 - `rho=nothing`: Initial ρ in emitters per unit area. If provided with
@@ -133,7 +107,7 @@ Run the collapsed Gibbs sampler on a set of localizations.
 - `spatial_model=:locmix`: `:ipp` (inhomogeneous Poisson process: a fixed pilot intensity
   map g, bandwidth `intensity_bandwidth`, times the global density ρ; partition-invariant),
   `:flat` (uniform) or `:locmix` (the default; localization mixture, depends on the
-  partitioning).
+  partitioning; 2D only, 3D localizations need `:flat` or `:ipp`).
   The chain's exposure is the padded, floored `UniformSpatialPrior` area (as `:flat`), the
   map is built from `locs` and normalized over that box, so at g ≡ 1 `:ipp` equals `:flat`.
 - `intensity_bandwidth=0.2`: Pilot-intensity kernel bandwidth h (μm) for `:ipp`.
@@ -147,7 +121,7 @@ Run the collapsed Gibbs sampler on a set of localizations.
 - `callback_interval=1`: How often to call callback (at least 1 when a callback is given)
 # Move distribution
 - 50%: Allocation Gibbs sweep (full sweep per iteration)
-- 25%: Split/merge (K ± 1, restricted Gibbs scan)
+- 25%: Split/merge (K ± 1, restricted Gibbs scan; one attempt per $(_EMITTERS_PER_SM_ATTEMPT) expected emitters)
 - 25%: Birth/death (K ± 1, singleton detach/absorb)
 - `n_restricted_scans=5`: Jain-Neal restricted Gibbs scans per split/merge.
   0 = sequential allocation only (Round 3 behavior).
@@ -170,7 +144,7 @@ function run_collapsed_chain(
     shape_prior_shape::Float64 = 2.0,
     shape_prior_scale::Float64 = 1.0,
     ρ_prior_shape::Float64 = 2.0,
-    ρ_prior_rate::Float64 = 1.0,
+    ρ_prior_rate::Union{Nothing, Float64} = nothing,
     hierarchical_interval::Int = 100,
     accumulators::Vector{<:AbstractAccumulator} = AbstractAccumulator[],
     verbose::Bool = false,
@@ -191,6 +165,8 @@ function run_collapsed_chain(
     if N == 0
         error("No localizations provided")
     end
+    _require_valid_fits(locs, "run_collapsed_chain")
+    ρ_rate = _rho_prior_rate(ρ_prior_rate, locs)
 
     allocation_model in (:dm, :decoupled, :categorical) ||
         throw(ArgumentError("allocation_model must be :dm, :decoupled, or :categorical (got :$allocation_model)"))
@@ -211,6 +187,7 @@ function run_collapsed_chain(
     end
     _learn_mu = learn_distribution === true || learn_distribution === :mu
     _learn_shape = learn_distribution === true || learn_distribution === :shape
+    _learn_shape && (shape = clamp(shape, _SHAPE_RANGE...))
     if rho !== nothing && rho <= 0.0
         throw(ArgumentError("rho must be positive when provided (got $rho)"))
     end
@@ -229,6 +206,11 @@ function run_collapsed_chain(
                             "(got :$spatial_model)"))
     motion in (:none, :linear) ||
         throw(ArgumentError("motion must be :none or :linear (got :$motion)"))
+    # The mixture prior's grid is a map of x and y; a third axis would go uncharged.
+    if spatial_model === :locmix && motion === :none && any(l -> hasproperty(l, :z), locs)
+        throw(ArgumentError("spatial_model=:locmix (the default) has a prior over x and y " *
+            "only, so 3D localizations are over-split. Pass spatial_model=:flat or :ipp."))
+    end
     motion === :linear && verbose &&
         println("motion=:linear uses the motion model's own spatial prior " *
         "(flat position + velocity); spatial_model=:$spatial_model is not applied")
@@ -284,10 +266,11 @@ function run_collapsed_chain(
     end
 
     μ = μ_prior_shape * μ_prior_scale  # Initial μ from prior mean
+    _learn_mu && (μ = clamp(μ, _MU_RANGE...))
     current_shape = shape
     A = spatial_area(state.spatial)
     use_data_start = use_poisson_k_prior && _data_scaled_rho_start(state.spatial)
-    ρ = _initial_rho(rho, use_data_start, N, μ, A, ρ_prior_shape, ρ_prior_rate)
+    ρ = _initial_rho(rho, use_data_start, N, μ, A, ρ_prior_shape, ρ_rate)
 
     acceptance = Dict{Symbol, Tuple{Int, Int}}(
         :gibbs_sweep => (0, 0),
@@ -303,7 +286,7 @@ function run_collapsed_chain(
         shape_prior_shape = shape_prior_shape,
         shape_prior_scale = shape_prior_scale,
         ρ_prior_shape = ρ_prior_shape,
-        ρ_prior_rate = ρ_prior_rate,
+        ρ_prior_rate = ρ_rate,
         allocation_model = allocation_model,
         gamma = gamma,
     )
@@ -318,10 +301,12 @@ function run_collapsed_chain(
             acceptance[:gibbs_sweep] = (prev[1] + 1, prev[2] + 1)
         elseif r < 0.75
             # Split-merge
-            accepted, move_type = propose_split_merge!(state, locs, μ, current_shape, ρ;
-                                                        n_restricted_scans=n_restricted_scans)
-            prev = acceptance[move_type]
-            acceptance[move_type] = (prev[1] + (accepted ? 1 : 0), prev[2] + 1)
+            for _sm in 1:_n_split_merge(N, μ)
+                accepted, move_type = propose_split_merge!(state, locs, μ, current_shape, ρ;
+                                                            n_restricted_scans=n_restricted_scans)
+                prev = acceptance[move_type]
+                acceptance[move_type] = (prev[1] + (accepted ? 1 : 0), prev[2] + 1)
+            end
         else
             # Birth-death (multiple substeps for K-mixing throughput)
             for _bd in 1:n_bd_substeps
@@ -331,13 +316,15 @@ function run_collapsed_chain(
             end
         end
 
-        # Hierarchical updates
+        # Hierarchical updates: one step of the pooled walks, with a fixed step size of 0.3
         if iter % hierarchical_interval == 0
             if _learn_mu
-                μ = _update_mu_collapsed(state, μ, current_shape, config_nt)
+                μ, _ = _update_mu_collapsed_global!([state], μ, current_shape, config_nt, 0.3;
+                                                    n_steps=1)
             end
             if _learn_shape
-                current_shape = _update_shape_collapsed(state, μ, current_shape, config_nt)
+                current_shape, _ = _update_shape_collapsed_global!([state], μ, current_shape,
+                                                                   config_nt, 0.3; n_steps=1)
             end
             # Conjugate ρ update only when rho learning is enabled and the
             # target actually uses the Poisson(ρA) K prior.
@@ -412,11 +399,13 @@ function run_collapsed_iterations!(
                 acceptance[:gibbs_sweep] = (prev[1] + 1, prev[2] + 1)
             end
         elseif r < 0.75
-            accepted, move_type = propose_split_merge!(state, locs, μ, shape, ρ;
-                                                        n_restricted_scans=n_restricted_scans)
-            if acceptance !== nothing
-                prev = acceptance[move_type]
-                acceptance[move_type] = (prev[1] + (accepted ? 1 : 0), prev[2] + 1)
+            for _sm in 1:_n_split_merge(length(locs), μ)
+                accepted, move_type = propose_split_merge!(state, locs, μ, shape, ρ;
+                                                            n_restricted_scans=n_restricted_scans)
+                if acceptance !== nothing
+                    prev = acceptance[move_type]
+                    acceptance[move_type] = (prev[1] + (accepted ? 1 : 0), prev[2] + 1)
+                end
             end
         else
             for _bd in 1:n_bd_substeps
@@ -448,7 +437,7 @@ output_emitter_type(::Type{<:ClusterStats{3}}) = SMLMData.Emitter3DFit{Float64}
 
 Build the output emitter for a cluster from its posterior mean + covariance.
 Dispatches on the feature dimension: 2D → Emitter2DFit, 3D → Emitter3DFit.
-photons = number of localizations in the cluster.
+The field `photons` holds the number of localizations in the cluster, not photons.
 """
 function make_emitter(cs::ClusterStats{2}, id::Int)
     mx, my = posterior_mean(cs)
@@ -469,6 +458,9 @@ function make_emitter(cs::ClusterStats{3}, id::Int)
         0.0, 0.0, 1, 1, 0, id)
 end
 
+# The spatial model matters only where it holds more than the prior of a position (motion.jl).
+make_emitter(cs, ::AbstractSpatialModel, id::Int) = make_emitter(cs, id)
+
 function extract_emitters(state::CollapsedState,
                            locs::Vector{<:SMLMData.AbstractEmitter})
     ET = output_emitter_type(eltype(state.clusters))
@@ -478,7 +470,7 @@ function extract_emitters(state::CollapsedState,
         state.active[j] || continue
         cs.n == 0 && continue
         id += 1
-        push!(emitters, make_emitter(cs, id))
+        push!(emitters, make_emitter(cs, state.spatial, id))
     end
     return emitters
 end

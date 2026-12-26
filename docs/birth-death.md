@@ -39,10 +39,12 @@ Incremental $K \pm 1$ transitions with lower energy barriers than split/merge. T
 
 1. Pick random singleton cluster: $1/n_{\text{singletons}}$
 2. Compute the **predictive-only** absorb weight for each destination (no $(n_k+\gamma)$
-   factor — the DM contribution enters via $\Delta_{\text{partition}}$ in the MH ratio,
-   `collapsed_moves.jl:1151`):
+   factor — the DM contribution enters via $\Delta_{\text{partition}}$ in the MH ratio):
 
 $$w(k) = p_{\text{pred}}(d_i \mid \text{cluster}_k)$$
+
+   Clusters whose weight is proven to be below $e^{-50}$ of another's are not weighed; their share of
+   $\sum_k w(k)$ is below its rounding (`math_reference.md`, Section 7.1).
 
 3. Sample destination proportional to $w(k)$
 4. Absorb singleton loc into destination
@@ -67,7 +69,9 @@ Death forward and birth reverse are analogous with roles swapped.
 
 $$\log \alpha = \Delta_{\text{spatial}} + \Delta_{\text{partition}} + \Delta_{\text{proposal}} + \Delta_{\text{count}} + \Delta_{K\text{-prior}} + \Delta_{K!}$$
 
-(matches `collapsed_moves.jl`: `log_α = Δ_spatial + Δ_partition + Δ_proposal + Δ_count + Δ_K_prior + Δ_Kfac`.)
+Only the clusters that gain or lose the localization change, so all terms but $\Delta_{\text{proposal}}$ come from
+them alone (`_log_target_split`, shared with split/merge; a death takes its negative). The state changes only on
+acceptance.
 No $\Delta_{\text{move\_type}}$ --- the $p_{\text{birth}}/p_{\text{death}}$ boundary handling is already in $q_{\text{fwd}}/q_{\text{rev}}$.
 
 | Term | Definition |

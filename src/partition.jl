@@ -9,11 +9,12 @@ A partition of localizations for parallel processing.
 - `id`: Unique partition identifier
 - `locs`: Vector of localizations in this partition (typed for dispatch)
 - `original_indices`: Indices mapping back to original input
-- `is_boundary`: Flags for localizations near partition edge
+- `is_boundary`: Flags for localizations near the outline of an uncut cluster or, in a piece of
+  a cut one, near a cut. Emitters near them are looked at for the merge across partitions.
 - `parent_id`: 0 for original DBSCAN clusters, >0 if split from oversized
 - `is_overlap`: Flags for localizations included from sibling sub-partitions
-  for spatial context. Emitters primarily composed of overlap locs are discarded
-  after MAP-N extraction.
+  for spatial context. An emitter is reported by the partition in which most of its
+  localizations are core.
 """
 struct Partition{E<:SMLMData.AbstractEmitter}
     id::Int
@@ -32,6 +33,43 @@ function Partition{E}(id::Int, locs::Vector{E}, original_indices::Vector{Int},
 end
 
 """
+    _is_one_spot(locs) -> Bool
+
+True when the localizations scatter around their mean at most twice as widely (rms) as their
+own σ, that is, when they are no wider than about one emitter. Cutting such a partition does
+not make it smaller, because the overlap adds nearly all of it to every piece, and it puts
+the emitter in every piece: one with 1100 localizations was returned as about 30.
+"""
+function _is_one_spot(locs::Vector{<:SMLMData.AbstractEmitter})
+    w = [1 ./ get_sigma(l) .^ 2 for l in locs]
+    x = [get_coords(l) for l in locs]
+    center = sum(broadcast.(*, w, x)) ./ sum(w)
+    scatter = sum(sum(wi .* (xi .- center) .^ 2) for (wi, xi) in zip(w, x))
+    return scatter <= 2.0^2 * length(center) * (length(locs) - 1)
+end
+
+"""
+    _locs_per_spot(partitions) -> Float64
+
+Localizations per emitter-sized spot, from the positions alone: twice the median number of
+localizations a localization has within the distance that half the pairs from one emitter
+keep. It equals the localizations per emitter for separated emitters and is higher (about 1.7
+times for hexamers with 3σ sides) where neighbors overlap. At most 200 localizations are used.
+"""
+function _locs_per_spot(partitions)
+    counts = Int[]
+    total = sum(length(p.locs) for p in partitions)
+    step = cld(total, 200)
+    k = 0
+    for p in partitions, a in p.locs
+        k += 1
+        k % step == 0 || continue
+        push!(counts, count(b -> _pair_distance²(a, b) < 2 * log(2), p.locs))
+    end
+    return 2 * median(counts)
+end
+
+"""
     partition_locs(locs; partition_sigma, min_size, max_size, skip_size, boundary_margin, overlap)
 
 Partition localizations using precision-weighted DBSCAN.
@@ -40,17 +78,24 @@ Two localizations are neighbors if `||p_i - p_j|| / (σ_i + σ_j) < partition_si
 
 # Arguments
 - `locs`: Vector of localizations
-- `partition_sigma=3.0`: DBSCAN threshold in sigma units (Inf = no partitioning)
+- `partition_sigma=3.0`: DBSCAN threshold in sigma units (Inf = no partitioning: one partition of
+  all localizations, whatever `max_size`)
 - `min_size=0`: Minimum locs per partition (clusters below this are noise)
-- `max_size=1000`: Split partitions larger than this
-- `skip_size=typemax(Int)`: Skip partitions larger than this (Inf = never skip)
-- `boundary_margin=0.0`: Distance from edge to flag as boundary (0 = auto: partition_sigma×median(σ))
+- `max_size=1000`: Split partitions larger than this, except those no wider than about one
+  emitter
+- `skip_size=typemax(Int)`: Leave out clusters of at least this many localizations, whatever
+  `max_size` (default: none)
+- `boundary_margin=0.0`: Distance (μm) from the bounding box of a cluster, or from another piece
+  of a cut one, within which a localization is flagged as boundary
+  (0 = auto: partition_sigma×median(σ))
 - `overlap=:auto`: Overlap width for bisected oversized partitions. `:auto` uses
   `partition_sigma × median(σ)` (μm). Numeric value in μm. `0.0` disables overlap.
 - `bridge_ratio=0.0`: Split DBSCAN clusters joined only by low-density bridges.
   Disabled by default. Values in (0, 1] prune points whose local DBSCAN-neighbor
   count is below this fraction of the cluster's median neighbor count.
 - `min_split_size=3`: Minimum core component size retained by bridge refinement.
+
+Every localization must have a finite position and a finite σ above 0 (ArgumentError otherwise).
 
 # Returns
 - `partitions`: Vector of Partition for valid clusters
@@ -75,6 +120,8 @@ function partition_locs(
     if isempty(locs)
         return Partition{E}[], Partition{E}[]
     end
+    _require_valid_fits(locs, "partition_locs")      # one infinite σ would join the whole field
+    isinf(partition_sigma) && (max_size = typemax(Int))    # no partitioning: no cuts either
 
     # Auto boundary margin: scale with partition_sigma (partition gap ≈ partition_sigma*(σ_i+σ_j))
     sigmas = [mean_sigma(loc) for loc in locs]
@@ -119,17 +166,18 @@ function partition_locs(
         partition = Partition{E}(partition_id, cluster_locs, indices, is_boundary, 0)
 
         n_locs = length(cluster_locs)
-        if n_locs <= max_size
-            # Small enough, keep as-is
-            push!(partitions, partition)
-            partition_id += 1
-        elseif n_locs >= skip_size
+        if n_locs >= skip_size
             # Too large, skip entirely
             push!(skipped, partition)
+            partition_id += 1
+        elseif n_locs <= max_size || _is_one_spot(cluster_locs)
+            # Small enough, or too narrow to cut: keep as-is
+            push!(partitions, partition)
             partition_id += 1
         else
             # Between max_size and skip_size: split recursively with overlap
             sub_partitions = split_partition(partition, max_size, boundary_margin, partition_id; overlap=overlap_um)
+            _flag_cuts!(sub_partitions, boundary_margin)
             for sp in sub_partitions
                 push!(partitions, sp)
                 partition_id += 1
@@ -555,6 +603,33 @@ function split_partition(
     end
 
     return sub_partitions
+end
+
+"""
+    _flag_cuts!(pieces, margin) -> pieces
+
+Flag as boundary every localization of the `pieces` cut from one cluster that lies within
+`margin` (μm) of a localization that is core in another piece. `split_partition` copies the
+flags of the uncut cluster, which mark its bounding box and say nothing about the cuts.
+"""
+function _flag_cuts!(pieces::Vector{<:Partition}, margin::Float64)
+    length(pieces) > 1 || return pieces
+    all(p -> all(p.is_boundary), pieces) && return pieces        # as with partition_sigma = Inf
+    # Every localization once, from the piece where it is core
+    core = reduce(vcat, [p.locs[.!p.is_overlap] for p in pieces])
+    home = reduce(vcat, [fill(k, count(!, p.is_overlap)) for (k, p) in enumerate(pieces)])
+    original = reduce(vcat, [p.original_indices[.!p.is_overlap] for p in pieces])
+    coords = coords_matrix(core)
+    tree = KDTree(coords)
+    near_cut = Set{Int}()
+    for i in eachindex(core)
+        neighbors = inrange(tree, view(coords, :, i), margin)
+        any(j -> home[j] != home[i], neighbors) && push!(near_cut, original[i])
+    end
+    for p in pieces, (j, i) in enumerate(p.original_indices)
+        i in near_cut && (p.is_boundary[j] = true)
+    end
+    return pieces
 end
 
 """

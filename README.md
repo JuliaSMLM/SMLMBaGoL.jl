@@ -57,14 +57,16 @@ correct. This second assumption can be relaxed: where `σ` carries a uniform exc
 into each localization in quadrature (`σ² + τ²`) before grouping.
 The finder extends its initial 0–14 nm M-step grid as needed, up to the numerical
 `tau_max_um` cap (default 50 nm). A result with `censored=true` is a lower bound,
-not a converged root; `se_adjust=:auto` throws before applying a censored result.
+not a converged root; `se_adjust=:auto` never applies a censored result.
 
 The method requires `g_start_um` above the root. The unchanged 8 nm default suits
 τ below 8 nm. For larger τ, such as
 16 nm, call `estimate_se_adjust` with `g_start_um=0.03`, then pass
 the estimate as a numeric `se_adjust`. A start below the root can find a spurious,
 too-small τ; the finder warns and reports `start_overmerged=false` when its first
-M-step has `m(g_start) ≥ g_start`.
+M-step has `m(g_start) ≥ g_start`, and `se_adjust=:auto` then stops with an error instead of
+applying the value. In a field too small to tell, it warns and goes on with 8 nm, the most it ever
+applies.
 
 ## Installation
 
@@ -77,12 +79,16 @@ Pkg.add("SMLMBaGoL")
 
 ```julia
 using SMLMBaGoL
-using SMLMData
+
+# Localizations to try it on: eight emitters on a circle of 100 nm, seen about 10 times each.
+# With your own data, `smld` is an SMLMData.BasicSMLD of localizations.
+smld = simulate_nmer(n=8, diameter=0.1).smld
 
 # Group localizations into emitters — returns (BasicSMLD, BaGoLDiagnostics)
 result_smld, diagnostics = run_bagol(smld)
 
-# Grouped emitter positions (Emitter2DFit, with posterior uncertainties)
+# Grouped emitter positions (Emitter2DFit, with posterior uncertainties);
+# their field `photons` holds the number of localizations, not photons
 result_smld.emitters
 
 # Posterior summary
@@ -93,7 +99,7 @@ diagnostics.posterior_k   # histogram of the field's total emitter count over th
 `run_bagol` also accepts a `Vector` of localizations directly, given a camera:
 
 ```julia
-result_smld, diagnostics = run_bagol(locs; camera=camera)
+result_smld, diagnostics = run_bagol(smld.emitters; camera=smld.camera)
 ```
 
 ## Key options
@@ -128,8 +134,9 @@ precision-DBSCAN percolates into large partitions, are under-counted (measured o
 simulations). The new option `spatial_model = :ipp` is an inhomogeneous Poisson process:
 emitters have intensity ρ·g(θ), with the shape g a fixed pilot intensity map estimated once from
 all localizations (bandwidth `intensity_bandwidth`, default 0.2 μm) and ρ the learned global
-emitter density. It is partition-invariant (exactly, for separated groups under the default DM allocation with the Poisson K prior, fixed hyperparameters and no overlap copies) and calibrated for dense fields, but under-splits
-isolated structures (rulers, origami, single-structure fields), where `:locmix` is the better choice.
+emitter density. It is partition-invariant (exactly, for separated groups under the default DM allocation with the Poisson K prior, fixed hyperparameters and no overlap copies) and calibrated for dense fields, but can
+count a structure alone in its field (a ruler, an origami) high: up to 13% in simulated grids with
+spots 5σ apart, within 1% at 10σ. For close spots `:locmix` is the better choice.
 
 ## What you get back
 
@@ -142,6 +149,7 @@ Alongside the grouped `BasicSMLD`, `run_bagol` returns a `BaGoLDiagnostics` with
 - `posterior_image` — Rao-Blackwellized super-resolution posterior image (or `nothing`): each cluster's posterior density integrated over each pixel, summed over recorded iterations (`Float64`; divide by `n_iterations - burn_in` for emitters per pixel). It is a dense matrix over the field, 8 bytes per pixel: 5.0 GB (4.7 GiB) for a 25 µm × 25 µm field at the default 1 nm pixel, 0.2 GB at 5 nm
 - `se_adjust` — the applied uncertainty correction `(τx, τy)` in μm, or `nothing`
 - `convergence_trace` — per-sync `K`/μ/shape trace for burn-in assessment
+- `count_trace` — the field's emitter count at every recorded iteration; `count_rhat(d1, d2)` compares two runs with different seeds: `rhat` above 1.2 asks for more iterations, and `difference` says how far apart the two averages are
 
 ## Standard reports
 
@@ -164,13 +172,13 @@ respectively (package extensions).
 
 `run_bagol` automatically partitions large datasets with precision-weighted DBSCAN
 clustering, runs the partitions in parallel with synchronized global hierarchical
-updates, and deduplicates boundary emitters via Hungarian matching. Run with threads
+updates, and merges emitters found on both sides of a cut. Run with threads
 enabled (`julia --threads=auto`) to use the parallelism.
 
 ```julia
 result_smld, diagnostics = run_bagol(smld;
     partition_sigma    = 3.0,    # DBSCAN neighbor threshold in σ units
-    max_partition_size = 1000,   # split larger partitions with METIS
+    max_partition_size = 1000,   # split larger partitions with METIS (2500 at 200 locs/emitter)
     overlap            = :auto,  # boundary overlap for cross-partition context
     sync_interval      = 100)    # iterations between global μ/shape updates
 ```

@@ -125,6 +125,30 @@ function _data_loglik(em, groups, g_nm)
     ll
 end
 
+# How likely a scatter within the groups at least as large as the one seen is by chance, if
+# every group is one molecule and the reported σ miss an extra error of `extra` (μm): the
+# squared distances to the group means in units of the whole error (full covariance) then
+# follow a chi-square distribution with 2(n − 1) degrees of freedom for a group of n. 1 when no
+# group holds two localizations.
+const _USUAL_EXTRA_UM = 0.005     # well below the 8 nm start; with 0 small fields that do have 5 to 7 nm stopped
+function _chance_of_scatter(em, groups; extra = _USUAL_EXTRA_UM)
+    χ2 = 0.0; dof = 0
+    for ks in groups
+        length(ks) < 2 && continue
+        e1 = em[ks[1]]
+        Λ = zero(SMatrix{2, 2, Float64, 4}); η = zero(SVector{2, Float64}); q = 0.0
+        for i in ks
+            e = em[i]; c = get_cov_xy(e)
+            P = inv(SMatrix{2, 2, Float64, 4}(e.σ_x^2 + extra^2, c, c, e.σ_y^2 + extra^2))
+            u = SVector{2, Float64}(e.x - e1.x, e.y - e1.y)     # from a member, not from zero
+            Λ += P; η += P * u; q += u' * P * u
+        end
+        χ2 += q - η' * (Λ \ η)
+        dof += 2 * (length(ks) - 1)
+    end
+    dof == 0 ? 1.0 : ccdf(Chisq(dof), max(χ2, 0.0))
+end
+
 # E-step: group at τ (nm) with BaGoL, return within-group UNSCALED distances
 # d (nm), pair variance s2 = σ_a² + σ_b² (nm²), and pair-midpoint positions (μm)
 # for the spatial-block bootstrap. `se_adjust` is force-applied so a candidate τ
@@ -142,14 +166,14 @@ function _group_distances(smld, tau_nm; n_iterations, burn_in, grouping, bagol_k
                            posterior_pixel_size = 0.0, verbose = false,
                            _dahl_out = dref, bagol_kwargs...)
         n_emit = length(res.emitters)
-        n_emit == 0 && return (Float64[], Float64[], NTuple{2, Float64}[], 0, NaN)
+        n_emit == 0 && return (Float64[], Float64[], NTuple{2, Float64}[], 0, NaN, 1.0)
         groups = _dahl_label_groups(dref[])
     else
         res, _ = run_bagol(smld; se_adjust = (t, t), force_se_adjust = true,
                            n_iterations = n_iterations, burn_in = burn_in,
                            posterior_pixel_size = 0.0, verbose = false, bagol_kwargs...)
         n_emit = length(res.emitters)
-        n_emit == 0 && return (Float64[], Float64[], NTuple{2, Float64}[], 0, NaN)
+        n_emit == 0 && return (Float64[], Float64[], NTuple{2, Float64}[], 0, NaN, 1.0)
         groups = _assign_groups(em, res.emitters, grouping)
     end
     d = Float64[]; s2 = Float64[]; pos = NTuple{2, Float64}[]
@@ -163,7 +187,7 @@ function _group_distances(smld, tau_nm; n_iterations, burn_in, grouping, bagol_k
         end
     end
     ll = _data_loglik(em, groups, tau_nm)
-    d, s2, pos, n_emit, ll
+    d, s2, pos, n_emit, ll, _chance_of_scatter(em, groups)
 end
 
 # KS of the scaled-distance distribution against Rayleigh(1), at assumed τ (nm),
@@ -183,19 +207,48 @@ function _ks_rayleigh1(d, s2, tau_nm, idxs, z = nothing, buf = nothing)
     _ks_rayleigh1_sorted!(z, buf)
 end
 
-function _ks_rayleigh1_sorted!(z, buf)
-    sort!(z; scratch = buf)
+_rayleigh1_cdf(z) = 1 - exp(-z^2 / 2)
+
+# Kolmogorov–Smirnov distance of the sorted values `z` from `cdf`, over the ranks `ranks`. The
+# empirical distribution jumps from (i-1)/n to i/n at z[i], and the largest gap can be on either
+# side of a jump.
+function _ks_distance(cdf, z, ranks = eachindex(z))
     n = length(z)
-    maximum(abs(i / n - (1 - exp(-z[i]^2 / 2))) for i in 1:n)
+    maximum(ranks) do i
+        F = cdf(z[i])
+        max(i / n - F, F - (i - 1) / n)
+    end
 end
 
-# KS over a grid of τ (nm). One call allocates one scaled-distance buffer and one sort
-# workspace, both the size of the index set, and reuses them for every grid point.
+_ks_rayleigh1_sorted!(z, buf) = _ks_distance(_rayleigh1_cdf, sort!(z; scratch = buf))
+
+# f(task, n_tasks) on several tasks, for work that is split over a grid of τ. Each task holds
+# arrays the size of the pairs, so their number has a fixed limit: the memory of the search
+# does not grow with the number of threads beyond it.
+const _MAX_GRID_TASKS = 8
+_n_grid_tasks(n_grid, n_pairs, n_threads) =
+    n_pairs < 1000 ? 1 : min(n_grid, n_threads, _MAX_GRID_TASKS)
+function _over_grid(f, n_grid, n_pairs)
+    n_tasks = _n_grid_tasks(n_grid, n_pairs, Threads.nthreads())
+    @sync for task in 1:n_tasks
+        Threads.@spawn f(task, n_tasks)
+    end
+end
+
+# KS over a grid of τ (nm), threaded over the grid. Each task allocates one scaled-distance
+# buffer and one sort workspace, both the size of the index set, and reuses them for every
+# grid point.
 function _ks_rayleigh1_curve(d, s2, grid_nm, idxs)
-    t2 = first(grid_nm)^2
-    z = [d[k] / sqrt(s2[k] + 2t2) for k in idxs]
-    buf = similar(z)
-    [_ks_rayleigh1(d, s2, τ, idxs, z, buf) for τ in grid_nm]
+    ks = Vector{Float64}(undef, length(grid_nm))
+    _over_grid(length(grid_nm), length(idxs)) do task, n_tasks
+        t2 = first(grid_nm)^2
+        z = [d[k] / sqrt(s2[k] + 2t2) for k in idxs]
+        buf = similar(z)
+        for i in task:n_tasks:length(grid_nm)
+            ks[i] = _ks_rayleigh1(d, s2, grid_nm[i], idxs, z, buf)
+        end
+    end
+    ks
 end
 
 # RIGHT-BIASED M-step rule (Codex's tie rule), applied to KS values over a grid: among
@@ -226,12 +279,15 @@ _ks_top_qualifies(ks, ks_noise) =
     isfinite(ks[end]) && ks[end] ≤ minimum(k for k in ks if isfinite(k)) + ks_noise
 
 # Extend only when the top qualifies, reusing all previously computed KS values.
-# Own the grid so independent bootstrap threads never mutate their shared input.
-function _mstep_rb_ext(d, s2, grid_nm, idxs; ks_noise = 0.01, cap_nm)
+# `ks_curve(points)` returns the KS values at the grid points it is given: first the whole
+# grid, then each extension.
+_mstep_rb_ext(d, s2, grid_nm, idxs; kwargs...) =
+    _mstep_rb_ext(points -> _ks_rayleigh1_curve(d, s2, points, idxs), grid_nm; kwargs...)
+function _mstep_rb_ext(ks_curve, grid_nm; ks_noise = 0.01, cap_nm)
     grid = collect(Float64, grid_nm)
     length(grid) ≥ 2 || throw(ArgumentError("the M-step grid must have at least two points"))
     cap_nm ≥ maximum(grid) || throw(ArgumentError("cap_nm must be at least the M-step grid top"))
-    ks = _ks_rayleigh1_curve(d, s2, grid, idxs)
+    ks = ks_curve(grid)
     while _ks_top_qualifies(ks, ks_noise) && grid[end] < cap_nm
         top = grid[end]
         step = top - grid[end - 1]
@@ -247,7 +303,7 @@ function _mstep_rb_ext(d, s2, grid_nm, idxs; ks_noise = 0.01, cap_nm)
             end
         end
         append!(grid, new_points)
-        append!(ks, _ks_rayleigh1_curve(d, s2, new_points, idxs))
+        append!(ks, ks_curve(new_points))
     end
     m = _mstep_rb_pick(ks, grid; ks_noise, interpolate = true)
     censored = grid[end] == cap_nm && _ks_top_qualifies(ks, ks_noise)
@@ -266,7 +322,7 @@ function _ks_rayleigh1_tail(d, s2, tau_nm, idxs; qlo = 0.85, qhi = 0.99)
     n = length(z)
     lo = max(1, ceil(Int, qlo * n)); hi = min(n, floor(Int, qhi * n))
     lo ≥ hi && return NaN
-    maximum(abs(i / n - (1 - exp(-z[i]^2 / 2))) for i in lo:hi)
+    _ks_distance(_rayleigh1_cdf, z, lo:hi)
 end
 
 # SIGNED upper-tail ratio: mean empirical z over [qlo,qhi] vs the Rayleigh(1)
@@ -313,27 +369,89 @@ function _block_indices(pos, block_um, rng)
     _expand_block_indices(tiles, picks)
 end
 
-# Draw tile numbers serially to preserve the RNG stream; only active resamples
-# expand pair indices and allocate M-step scratch on the worker threads.
+# Fewest tiles holding pairs that give a confidence interval. In simulated fields with a known
+# grouping the 95% interval held the true τ in 0, 45 to 48, 68 to 72 and 74 to 79% of the fields
+# for 1, 2, 3 and 4 tiles, and in 77 to 90% for 5 to 20.
+const _MIN_CI_TILES = 5
+
+# KS against Rayleigh(1) of every bootstrap resample at one assumed τ (nm). A resample is the
+# list of all pairs with each pair repeated `copies[b, tile[k]]` times, so one sort of the pairs
+# serves all resamples: walking down the sorted pairs, `rank[b]` is the number of entries of
+# resample b so far. The copies of a pair take the ranks rank+1 to rank+copies at one value of
+# z, so the empirical distribution jumps there once, from rank/n to (rank + copies)/n. These are
+# the values `_ks_rayleigh1` gives on the expanded list, bit for bit.
+function _resampled_ks!(ks, rank, z, order, buf, d, s2, tau_nm, tile, copies, n)
+    t2 = tau_nm^2
+    @inbounds for k in eachindex(d)
+        z[k] = d[k] / sqrt(s2[k] + 2t2)
+    end
+    sortperm!(order, z; scratch = buf)
+    fill!(rank, 0.0)
+    fill!(ks, 0.0)
+    @inbounds for k in order
+        F = 1 - exp(-z[k]^2 / 2)
+        t = tile[k]
+        @simd for b in eachindex(ks)
+            m = copies[b, t]
+            below = F - rank[b] / n[b]
+            rank[b] += m
+            above = rank[b] / n[b] - F
+            ks[b] = ifelse(m > 0, max(ks[b], below, above), ks[b])
+        end
+    end
+end
+
+# The same over a grid: ks[b, i] for resample b at grid point i.
+function _resampled_ks_curves(d, s2, grid_nm, tile, copies, n)
+    ks = Matrix{Float64}(undef, length(n), length(grid_nm))
+    _over_grid(length(grid_nm), length(d)) do task, n_tasks
+        z = Vector{Float64}(undef, length(d))
+        order = Vector{Int}(undef, length(d))
+        buf = similar(order)
+        rank = zeros(length(n))
+        ks_i = zeros(length(n))
+        for i in task:n_tasks:length(grid_nm)
+            _resampled_ks!(ks_i, rank, z, order, buf, d, s2, grid_nm[i], tile, copies, n)
+            ks[:, i] .= ks_i
+        end
+    end
+    ks
+end
+
+# The M-step on `n_boot` spatial-block resamples of the pairs.
 # Returns the finite replicate estimates and the number of replicates censored at the cap.
+# Memory beside the pairs: three numbers per pair and task, `n_boot` numbers per tile and
+# `n_boot` per grid point.
 function _bootstrap_msteps(d, s2, pos, grid; n_boot, block_um, seed, ks_noise, cap_nm)
     n_boot == 0 && return (Float64[], 0)
     rng = MersenneTwister(seed)
     tiles = _block_tiles(pos, block_um)
-    picks = [[rand(rng, 1:length(tiles)) for _ in eachindex(tiles)] for _ in 1:n_boot]
-    boots_raw = Vector{Float64}(undef, n_boot)
-    ok = fill(false, n_boot)
-    boot_censored = fill(false, n_boot)            # byte arrays: independent thread writes
-    Threads.@threads for b in 1:n_boot
-        bi = _expand_block_indices(tiles, picks[b])
-        if !isempty(bi)
-            step = _mstep_rb_ext(d, s2, grid, bi; ks_noise, cap_nm)
-            boots_raw[b] = step.m
-            boot_censored[b] = step.censored
-            ok[b] = isfinite(step.m)
-        end
+    tile = zeros(Int, length(d))                   # tile number of each pair
+    for (t, pairs) in enumerate(tiles)
+        tile[pairs] .= t
     end
-    boots_raw[ok], count(boot_censored)
+    copies = zeros(n_boot, length(tiles))          # times resample b holds tile t
+    for b in 1:n_boot, _ in eachindex(tiles)
+        copies[b, rand(rng, 1:length(tiles))] += 1
+    end
+    n = copies * Float64[length(pairs) for pairs in tiles]          # pairs in each resample
+    boots = Float64[]
+    n_censored = 0
+    # Every resample starts from the same grid and extends it by the same rule, so the r-th
+    # request for a KS curve is at the same points for all: computed at the first request.
+    curves = Matrix{Float64}[]
+    for b in 1:n_boot
+        n[b] > 0 || continue
+        r = 0
+        step = _mstep_rb_ext(grid; ks_noise, cap_nm) do points
+            r += 1
+            r > length(curves) && push!(curves, _resampled_ks_curves(d, s2, points, tile, copies, n))
+            curves[r][b, :]
+        end
+        isfinite(step.m) && push!(boots, step.m)
+        n_censored += step.censored
+    end
+    boots, n_censored
 end
 
 # Build a precision-DBSCAN neighbor graph for reuse within its τ ceiling.
@@ -543,7 +661,8 @@ the cap, a lower bound rather than a self-consistent root.
 
 `smld` must hold **raw-σ** localizations (e.g. frame-connected blinks). τ is the
 correction to *find*, so an already-σ-corrected input
-(`metadata["sigma_corrected"]==true`) is rejected.
+(`metadata["sigma_corrected"]==true`) is rejected. Failed fits (an infinite σ_x or σ_y) are left
+out, with a warning.
 
 # Returns
 A `NamedTuple` with τ values in **μm**:
@@ -551,7 +670,12 @@ A `NamedTuple` with τ values in **μm**:
   a censored result is a lower bound, not a root
 - `ci_lo_um`, `ci_hi_um` — spatial-block-bootstrap 95% CI, conditional on the grouping of
   the E-step nearest `tau_hat_um`, or the censoring E-step when `censored=true`
-  (it omits E-step variability; nonfinite bootstrap estimates are excluded)
+  (it omits E-step variability; nonfinite bootstrap estimates are excluded). `NaN`, with a
+  warning, when the pairs fall in fewer than 5 blocks of `block_um`. The interval shows the
+  scatter between blocks, not the offset of the tie rule (`ks_noise`), which puts τ̂ about
+  0.2 nm high for a known grouping: in such simulations intervals from 5 to 20 blocks held the
+  true τ in 77 to 90% of the fields
+- `n_blocks` — number of blocks of `block_um` that hold pairs
 - `ks_at_hat` — KS-to-Rayleigh(1) at the estimate (lower = better fit)
 - `n_bagol` — number of BaGoL E-steps run (the search length)
 - `path_um` — the search trajectory as `(g, m)` pairs (grouping τ, M-step τ)
@@ -640,6 +764,9 @@ function estimate_se_adjust(smld::SMLMData.SMLD;
         bagol_kwargs...)
 
     _require_2d(smld.emitters, "estimate_se_adjust")
+    kept_rows = _rows_without_failed_fits(smld.emitters, "estimate_se_adjust")
+    kept_rows === nothing || (smld = _smld_rows(smld, kept_rows))
+    _require_valid_fits(smld.emitters, "estimate_se_adjust")
     graph_max_gb >= 0 || throw(ArgumentError("graph_max_gb must be non-negative (got $graph_max_gb)"))
     # τ is the σ-correction to FIND; finding it on already-corrected σ is ill-posed.
     md = hasproperty(smld, :metadata) ? smld.metadata : Dict{String, Any}()
@@ -694,7 +821,7 @@ function estimate_se_adjust(smld::SMLMData.SMLD;
     # E-step + M-step at g. Interpolating the KS threshold crossing removes grid
     # quantization; grouping changes and E-step noise still affect continuity of m(g).
     function evalm(g)
-        local d, s2, pos, n_emit, loglik
+        local d, s2, pos, n_emit, loglik, p_chance
         if _ng !== nothing && g > graph_ceiling_nm
             graph_ceiling_nm = min(cap_nm, max(2graph_ceiling_nm, g))
             # Free the old graph before building the larger one, so the two never coexist.
@@ -705,7 +832,7 @@ function estimate_se_adjust(smld::SMLMData.SMLD;
                 partition_sigma; graph_max_gb = graph_budget, graph_est_gb = graph_est)
             bagol_kwargs = (; bagol_kwargs..., neighbor_graph = _ng)
         end
-        d, s2, pos, n_emit, loglik = _group_distances(smld, g; n_iterations, burn_in, grouping, bagol_kwargs)
+        d, s2, pos, n_emit, loglik, p_chance = _group_distances(smld, g; n_iterations, burn_in, grouping, bagol_kwargs)
         n_bagol[] += 1
         isempty(d) && return nothing
         step = _mstep_rb_ext(d, s2, grid, eachindex(d); ks_noise, cap_nm)
@@ -725,7 +852,7 @@ function estimate_se_adjust(smld::SMLMData.SMLD;
         # is recomputable; the penalty constant shifts the peak, so confirm with the
         # proper ClusterStats marginal. (smlmclustering 2026-06-20.)
         bic = -2 * loglik + 2 * n_emit * log(length(smld.emitters))
-        push!(instr, (; g_nm = g, m_nm = m, n_pairs = length(d), n_emit, loglik, bic,
+        push!(instr, (; g_nm = g, m_nm = m, n_pairs = length(d), n_emit, p_chance, loglik, bic,
                       ks_full = _ks_rayleigh1(d, s2, g, ix),
                       ks_tail = _ks_rayleigh1_tail(d, s2, g, ix),
                       r_tail  = _r_tail(d, s2, g, ix)))
@@ -749,12 +876,17 @@ function estimate_se_adjust(smld::SMLMData.SMLD;
 
     # CI: reuse that grouping (so it is conditional on it: E-step variability is not in
     # it); bootstrap the right-biased M-step over spatial blocks (the independent unit).
-    # The resamples are independent and `_mstep_rb_ext` is pure (reads d/s2/grid,
-    # allocates its own scratch), so `_bootstrap_msteps` threads them after drawing
-    # every block pick SERIALLY: the exact MersenneTwister(seed) stream, so the CI is
-    # bit-identical to a serial loop.
-    boots, n_boot_censored = _bootstrap_msteps(d, s2, pos, grid; n_boot, block_um, seed,
-                                               ks_noise, cap_nm)
+    # `_bootstrap_msteps` draws every block pick from one MersenneTwister(seed) stream and
+    # threads over the grid, so the CI does not depend on the number of threads.
+    # Resampling a few blocks says next to nothing about τ̂ (one block: the same value each
+    # time, an interval of zero width), so too few give no interval.
+    n_blocks = length(_block_tiles(pos, block_um))
+    enough_blocks = n_blocks >= _MIN_CI_TILES
+    if n_boot > 0 && 0 < n_blocks && !enough_blocks
+        @warn "estimate_se_adjust: no confidence interval, because the pairs of localizations fall in $n_blocks block(s) of $block_um μm and at least $_MIN_CI_TILES are needed. The estimate itself does not depend on the blocks. For an interval use a larger field, or call estimate_se_adjust with a smaller block_um that is still wider than one molecule."
+    end
+    boots, n_boot_censored = _bootstrap_msteps(d, s2, pos, grid; block_um, seed, ks_noise, cap_nm,
+                                               n_boot = enough_blocks ? n_boot : 0)
     lo, hi = isempty(boots) ? (NaN, NaN) : quantile(boots, [0.025, 0.975])
     ks_at = isempty(d) ? NaN : _ks_rayleigh1(d, s2, τ, eachindex(d))
 
@@ -762,7 +894,7 @@ function estimate_se_adjust(smld::SMLMData.SMLD;
     if return_diagnostics
         # Compact arrays for BaGoLMakieExt — it PLOTS these, never re-runs BaGoL.
         diagnostics = (; d_nm = d, s2_nm2 = s2, pos_um = pos, tau_hat_nm = τ,
-                       grid_nm = grid,
+                       grid_nm = grid, block_um,
                        ks_path = _ks_rayleigh1_curve(d, s2, grid, eachindex(d)))
     end
 
@@ -771,7 +903,7 @@ function estimate_se_adjust(smld::SMLMData.SMLD;
        path_um = [(gᵢ / 1000, mᵢ / 1000) for (gᵢ, mᵢ) in path],
        converged = found.converged, method_path = found.method_path,
        censored, start_overmerged, grid_top_um = maximum(grid) / 1000, tau_max_um,
-       n_boot_censored,
+       n_boot_censored, n_blocks,
        instr, grouping, bagol_kwargs = _kw_used, diagnostics,
        graph_cached = _ng !== nothing, graph_est_gb = graph_est[],
        bracket_um = (found.bracket_nm[1] / 1000, found.bracket_nm[2] / 1000))
@@ -797,9 +929,7 @@ _halfnormal_cdf(z) = 2 * cdf(Normal(), z) - 1
 function _ks_halfnormal(d, s2, g_nm, idxs)
     isempty(idxs) && return NaN
     g2 = g_nm^2
-    z = sort!([abs(d[k]) / sqrt(s2[k] + 2g2) for k in idxs])
-    n = length(z)
-    maximum(abs(i / n - _halfnormal_cdf(z[i])) for i in 1:n)
+    _ks_distance(_halfnormal_cdf, sort!([abs(d[k]) / sqrt(s2[k] + 2g2) for k in idxs]))
 end
 
 # Per-axis M-step: g minimizing the Half-Normal KS over the grid. `ks_noise>0`
@@ -858,6 +988,9 @@ function estimate_se_adjust_peraxis(smld::SMLMData.SMLD;
         ks_noise::Float64 = 0.0, grid_um = 0.0:0.0001:0.014,
         n_iterations::Int = 4000, burn_in::Int = 2000, bagol_kwargs...)
     _require_2d(smld.emitters, "estimate_se_adjust_peraxis")
+    kept_rows = _rows_without_failed_fits(smld.emitters, "estimate_se_adjust_peraxis")
+    kept_rows === nothing || (smld = _smld_rows(smld, kept_rows))
+    _require_valid_fits(smld.emitters, "estimate_se_adjust_peraxis")
     md = hasproperty(smld, :metadata) ? smld.metadata : Dict{String, Any}()
     if get(md, "sigma_corrected", false) == true
         throw(ArgumentError("estimate_se_adjust_peraxis expects raw-σ localizations, but the input SMLD " *

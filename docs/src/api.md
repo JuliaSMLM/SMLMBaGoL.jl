@@ -195,6 +195,7 @@ ChainDiagnosticAccumulator
 effective_sample_size
 autocorrelation
 split_gelman_rubin
+count_rhat
 indicator_ess
 run_mixing_test
 ```

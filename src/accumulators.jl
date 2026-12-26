@@ -83,19 +83,21 @@ end
 accumulator_result(acc::_CoreCountBuffer) = acc.buf
 
 """
-    _record_field_k!(counts, bufs, it_lo, it_hi, burn_in) -> counts
+    _record_field_k!(counts, trace, bufs, it_lo, it_hi, burn_in) -> counts
 
 Internal: for each recorded iteration in `it_lo:it_hi` (after burn-in), sum the
 partitions' core-weighted counts into the field total, round it to the nearest
-integer K and add one to `counts[K+1]`.
+integer K and add one to `counts[K+1]`; the unrounded total is appended to `trace`.
 """
-function _record_field_k!(counts::Vector{Int}, bufs::Vector{_CoreCountBuffer},
+function _record_field_k!(counts::Vector{Int}, trace::Vector{Float64},
+                          bufs::Vector{_CoreCountBuffer},
                           it_lo::Int, it_hi::Int, burn_in::Int)
     for it in max(it_lo, burn_in + 1):it_hi
         tot = 0.0
         for b in bufs
             tot += b.buf[mod1(it, length(b.buf))]
         end
+        push!(trace, tot)
         k = round(Int, tot)
         length(counts) < k + 1 && append!(counts, zeros(Int, k + 1 - length(counts)))
         counts[k + 1] += 1
@@ -191,6 +193,20 @@ end
 const _TSHIFT = 4
 const _TILE = 1 << _TSHIFT
 
+# An emitter's deposit in a partition image that has not been made yet: the posterior position of
+# one cluster and the number of recorded iterations in a row that it stands for (0 = none).
+struct _WaitingDeposit
+    members::UInt64             # which localizations the cluster holds (`_membership_keys!`)
+    iterations::Int
+    weight::Float64             # per iteration
+    mx::Float64
+    my::Float64
+    Σxx::Float64
+    Σxy::Float64
+    Σyy::Float64
+end
+const _NO_DEPOSIT = _WaitingDeposit(0, 0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+
 """
     _TiledPosteriorImage(; pixel_size, is_overlap, origin, n_sigma=4.0)
 
@@ -198,8 +214,15 @@ Internal: one partition's posterior image in `run_bagol`. Same grid and deposits
 auto-sized `PosteriorImage` (the partition's localizations, pixel edges on the full-field
 lattice at `origin`), but stored as `_TILE`×`_TILE` tiles allocated where a deposit lands.
 A dense image over each partition's bounding box can hold many times the area its deposits
-cover, since a few partitions sprawl across the field. Merged into a dense `PosteriorImage`, it adds the same pixel values in
-the same order as a dense partition image, so the merged image is unchanged.
+cover, since a few partitions sprawl across the field.
+
+Most emitters hold the same localizations from one iteration to the next, and then make the
+same deposit. It is made once, times the number of iterations, when the emitter's
+localizations change or the image is read (`_finish!`). The image then equals one of a deposit
+in every iteration to about 1e-12 of its largest pixel, not to the last bit: the sums round
+differently, and a cluster's statistics change in their last digits when a localization
+leaves and returns. `PosteriorImage` deposits at once, because its `image` can be read at any
+time.
 """
 mutable struct _TiledPosteriorImage <: AbstractAccumulator
     edges_x::Vector{Float64}
@@ -213,6 +236,8 @@ mutable struct _TiledPosteriorImage <: AbstractAccumulator
     origin::Union{Nothing, NTuple{2, Float64}}
     dir::Matrix{Int32}                         # tile number per (tile column, tile row); 0 = none
     tiles::Vector{Vector{Float64}}             # _TILE² pixels each, row index fastest
+    waiting::Vector{_WaitingDeposit}           # one per cluster slot
+    _keys::Vector{UInt64}
     _core::Vector{Int}
     _col::Vector{NTuple{2, Int}}
     _edge::Vector{NTuple{3, Int}}
@@ -228,8 +253,8 @@ function _TiledPosteriorImage(; pixel_size::Float64, n_sigma::Float64 = 4.0,
     ov = is_overlap === nothing ? nothing : Vector{Bool}(is_overlap)
     org = origin === nothing ? nothing : (Float64(origin[1]), Float64(origin[2]))
     return _TiledPosteriorImage(Float64[0.0, 1.0], Float64[0.0, 1.0], 0, 0, pixel_size, n_sigma,
-                                false, ov, org, zeros(Int32, 0, 0), Vector{Float64}[], Int[],
-                                NTuple{2, Int}[], NTuple{3, Int}[], Float64[], Float64[], Float64[])
+                                false, ov, org, zeros(Int32, 0, 0), Vector{Float64}[],
+                                _WaitingDeposit[], UInt64[], Int[], NTuple{2, Int}[], NTuple{3, Int}[], Float64[], Float64[], Float64[])
 end
 
 const _ImageAcc = Union{PosteriorImage, _TiledPosteriorImage}
@@ -273,8 +298,17 @@ end
 # Internal: pixels the tiled image holds in memory.
 _stored_pixels(acc::_TiledPosteriorImage) = length(acc.tiles) * _TILE^2
 
-# Internal: pixel edges sized from the chain's localizations (snapped to `origin`'s lattice).
-function _auto_edges(acc::_ImageAcc, locs::Vector{<:SMLMData.AbstractEmitter})
+# Internal: how far (μm) the motion model can put an emitter's position, with its uncertainty,
+# beyond where a still one would be. The position is at mid-run, at most half the run from any
+# localization, so an end-to-end drift of standard deviation σv adds σv/2 to its uncertainty and
+# moves it by half the drift found.
+_motion_reach(σv::Real) = 4 * Float64(σv)
+_motion_reach(sp::MotionSpatial) = _motion_reach(1 / sqrt(sp.Λv[1, 1]))
+_motion_reach(::AbstractSpatialModel) = 0.0
+
+# Internal: pixel edges sized from the chain's localizations (snapped to `origin`'s lattice),
+# `reach` (μm) wider on every side.
+function _auto_edges(acc::_ImageAcc, locs::Vector{<:SMLMData.AbstractEmitter}, reach::Float64)
     xs = [loc.x for loc in locs]
     ys = [loc.y for loc in locs]
     ps = acc.pixel_size
@@ -282,7 +316,7 @@ function _auto_edges(acc::_ImageAcc, locs::Vector{<:SMLMData.AbstractEmitter})
     # (n_sigma = 4) fits inside this pad (with σ_xy ≠ 0 nearly so); only a single-localization
     # cluster at a corner of the partition can reach past it, losing at most ~0.3% of its
     # mass (dropped, not moved).
-    pad = 3 * maximum(max(loc.σ_x, loc.σ_y) for loc in locs) + ps
+    pad = 3 * maximum(max(loc.σ_x, loc.σ_y) for loc in locs) + ps + reach
     xmin, xmax = minimum(xs) - pad, maximum(xs) + pad
     ymin, ymax = minimum(ys) - pad, maximum(ys) + pad
     if acc.origin !== nothing
@@ -293,16 +327,18 @@ function _auto_edges(acc::_ImageAcc, locs::Vector{<:SMLMData.AbstractEmitter})
     return collect(xmin:ps:(xmax + ps)), collect(ymin:ps:(ymax + ps))
 end
 
-function _ensure_initialized!(acc::PosteriorImage, locs::Vector{<:SMLMData.AbstractEmitter})
+function _ensure_initialized!(acc::PosteriorImage, locs::Vector{<:SMLMData.AbstractEmitter},
+                              reach::Float64 = 0.0)
     acc.initialized && return
-    acc.edges_x, acc.edges_y = _auto_edges(acc, locs)
+    acc.edges_x, acc.edges_y = _auto_edges(acc, locs, reach)
     acc.image = zeros(length(acc.edges_x) - 1, length(acc.edges_y) - 1)
     acc.initialized = true
 end
 
-function _ensure_initialized!(acc::_TiledPosteriorImage, locs::Vector{<:SMLMData.AbstractEmitter})
+function _ensure_initialized!(acc::_TiledPosteriorImage, locs::Vector{<:SMLMData.AbstractEmitter},
+                              reach::Float64 = 0.0)
     acc.initialized && return
-    acc.edges_x, acc.edges_y = _auto_edges(acc, locs)
+    acc.edges_x, acc.edges_y = _auto_edges(acc, locs, reach)
     acc.nx = length(acc.edges_x) - 1
     acc.ny = length(acc.edges_y) - 1
     acc.dir = zeros(Int32, cld(acc.nx, _TILE), cld(acc.ny, _TILE))
@@ -645,23 +681,98 @@ function _xy_cov(cs::ClusterStats{3})
     c = posterior_cov(cs)
     return c[1], c[4], c[2]
 end
-_xy_cov(cs::MotionClusterStats) = _xy_cov(cs.base)
+
+# Internal: position, and x-y covariance block, of a cluster as the list of emitters gives them.
+# With motion the position is the one at the reference time, and its uncertainty includes that of
+# the velocity; the localizations' mean is where the emitter was on average while it was seen.
+_xy_mean(cs, _spatial) = posterior_mean(cs)
+_xy_mean(cs::MotionClusterStats, sp::MotionSpatial) = motion_posterior(cs, sp.Λv)[1]
+_xy_gaussian(cs, _spatial) = (posterior_mean(cs), _xy_cov(cs))
+function _xy_gaussian(cs::MotionClusterStats, sp::MotionSpatial)
+    μ̂, _, Σ, _ = motion_posterior(cs, sp.Λv)
+    return μ̂, (Σ[1, 1], Σ[1, 2], Σ[2, 2])
+end
+
+"""
+    _membership_keys!(keys, state) -> keys
+
+Internal: one number per cluster slot that tells which localizations the cluster holds: the
+sum, modulo 2⁶⁴, of a scrambled number (SplitMix64) for each. Two different groups share a key
+with probability about 2⁻⁶⁴.
+"""
+function _membership_keys!(keys::Vector{UInt64}, state::CollapsedState)
+    resize!(keys, length(state.clusters))
+    fill!(keys, 0)
+    @inbounds for i in eachindex(state.assignments)
+        c = state.assignments[i]
+        c > 0 || continue
+        x = (i % UInt64) * 0x9e3779b97f4a7c15
+        x = (x ⊻ (x >> 30)) * 0xbf58476d1ce4e5b9
+        x = (x ⊻ (x >> 27)) * 0x94d049bb133111eb
+        keys[c] += x ⊻ (x >> 31)
+    end
+    return keys
+end
+
+# Internal: get ready for one iteration's deposits.
+_start_deposits!(::PosteriorImage, state::CollapsedState) = nothing
+function _start_deposits!(acc::_TiledPosteriorImage, state::CollapsedState)
+    _membership_keys!(acc._keys, state)
+    while length(acc.waiting) < length(state.clusters)
+        push!(acc.waiting, _NO_DEPOSIT)
+    end
+    return nothing
+end
+
+# Internal: count one more iteration for the deposit waiting in slot j, if the cluster there
+# still holds the same localizations.
+_repeat_deposit!(::PosteriorImage, j::Int) = false
+function _repeat_deposit!(acc::_TiledPosteriorImage, j::Int)
+    d = acc.waiting[j]
+    (d.iterations > 0 && d.members == acc._keys[j]) || return false
+    acc.waiting[j] = _WaitingDeposit(d.members, d.iterations + 1, d.weight, d.mx, d.my,
+                                     d.Σxx, d.Σxy, d.Σyy)
+    return true
+end
+
+# Internal: the deposit of the cluster in slot j for this iteration.
+_add_deposit!(acc::PosteriorImage, j::Int, w::Float64, position::Vararg{Float64, 5}) =
+    _deposit_gaussian!(acc, w, position...)
+function _add_deposit!(acc::_TiledPosteriorImage, j::Int, w::Float64, position::Vararg{Float64, 5})
+    _make_deposit!(acc, j)
+    acc.waiting[j] = _WaitingDeposit(acc._keys[j], 1, w, position...)
+    return nothing
+end
+
+# Internal: put the deposit waiting in slot j into the image.
+function _make_deposit!(acc::_TiledPosteriorImage, j::Int)
+    d = acc.waiting[j]
+    d.iterations > 0 || return nothing
+    _deposit_gaussian!(acc, d.iterations * d.weight, d.mx, d.my, d.Σxx, d.Σxy, d.Σyy)
+    acc.waiting[j] = _NO_DEPOSIT
+    return nothing
+end
+
+"""Internal: do what an accumulator has put off. Reading it does this too."""
+_finish!(::AbstractAccumulator) = nothing
+_finish!(acc::_TiledPosteriorImage) = foreach(j -> _make_deposit!(acc, j), eachindex(acc.waiting))
 
 function accumulator_update!(acc::_ImageAcc, state::CollapsedState,
                              locs::Vector{<:SMLMData.AbstractEmitter},
                              μ::Float64, shape::Float64, iter::Int)
-    _ensure_initialized!(acc, locs)
+    _ensure_initialized!(acc, locs, _motion_reach(state.spatial))
     ov = acc.is_overlap
     weighted = ov !== nothing && any(ov)
     weighted && _core_counts!(acc._core, state, ov)
+    _start_deposits!(acc, state)
 
     for (j, cs) in enumerate(state.clusters)
         (state.active[j] && cs.n > 0) || continue
+        _repeat_deposit!(acc, j) && continue
         w = weighted ? acc._core[j] / cs.n : 1.0
         w > 0 || continue
-        mx, my = posterior_mean(cs)
-        Σ_xx, Σ_xy, Σ_yy = _xy_cov(cs)
-        _deposit_gaussian!(acc, w, Float64(mx), Float64(my), Float64(Σ_xx), Float64(Σ_xy), Float64(Σ_yy))
+        (mx, my), (Σ_xx, Σ_xy, Σ_yy) = _xy_gaussian(cs, state.spatial)
+        _add_deposit!(acc, j, w, Float64(mx), Float64(my), Float64(Σ_xx), Float64(Σ_xy), Float64(Σ_yy))
     end
 end
 
@@ -681,6 +792,7 @@ end
 
 # Internal: f(ix, iy, value) for every pixel of every allocated tile inside the grid.
 function _each_tile_pixel(f, acc::_TiledPosteriorImage)
+    _finish!(acc)
     @inbounds for ty in axes(acc.dir, 2), tx in axes(acc.dir, 1)
         k = acc.dir[tx, ty]
         k == 0 && continue
@@ -798,7 +910,7 @@ function accumulator_update!(acc::NNDistHist, state::CollapsedState,
         state.active[j] || continue
         cs.n == 0 && continue
         n_pos += 1
-        mx, my = posterior_mean(cs)
+        mx, my = _xy_mean(cs, state.spatial)
         acc._pos_x[n_pos] = mx
         acc._pos_y[n_pos] = my
     end
@@ -896,10 +1008,11 @@ mutable struct PSMAccumulator <: AbstractAccumulator
     counts::Union{Vector{UInt16}, Vector{UInt32}}  # Packed upper triangle, including diagonal
     n_samples::Int           # Number of iterations accumulated
     n_locs::Int              # Set on first update
-    _members::Vector{Int}    # Workspace: cluster member indices
+    _members::Vector{Int}    # Workspace: localizations ordered by cluster
+    _stops::Vector{Int}      # Workspace: where each cluster ends in `_members`
 end
 
-PSMAccumulator() = PSMAccumulator(UInt16[], 0, 0, Int[])
+PSMAccumulator() = PSMAccumulator(UInt16[], 0, 0, Int[], Int[])
 
 @inline _psm_index(i::Int, j::Int) = j * (j - 1) ÷ 2 + i  # i ≤ j, packed by column
 
@@ -912,41 +1025,44 @@ function accumulator_update!(acc::PSMAccumulator, state::CollapsedState,
     if acc.n_locs == 0
         acc.n_locs = n
         acc.counts = zeros(UInt16, n * (n + 1) ÷ 2)
-        sizehint!(acc._members, n)
     end
 
     # Every count is bounded by n_samples; widen once before UInt16 could overflow.
     if acc.n_samples >= typemax(UInt16) && acc.counts isa Vector{UInt16}
         acc.counts = UInt32.(acc.counts)
     end
-    _update_psm_counts!(acc.counts, acc._members, state, n)
+    _update_psm_counts!(acc.counts, acc._members, acc._stops, state, n)
     acc.n_samples += 1
 end
 
-function _update_psm_counts!(counts::Vector{T}, members, state, n) where T
-    # Iterate active clusters, collect members, increment pairs
-    @inbounds for (j, cs) in enumerate(state.clusters)
-        state.active[j] || continue
-        cs.n == 0 && continue
+function _update_psm_counts!(counts::Vector{T}, members, stops, state, n) where T
+    # Order the localizations by cluster slot, in index order within a slot (counting sort)
+    n_slots = length(state.clusters)
+    resize!(members, n)
+    resize!(stops, n_slots + 1)
+    fill!(stops, 0)
+    @inbounds for i in 1:n
+        c = state.assignments[i]
+        c > 0 && (stops[c + 1] += 1)
+    end
+    @inbounds for c in 1:n_slots
+        stops[c + 1] += stops[c]             # stops[c]: members of the slots before c
+    end
+    @inbounds for i in 1:n
+        c = state.assignments[i]
+        c > 0 && (members[stops[c] += 1] = i)  # stops[c]: the last member of slot c, at the end
+    end
 
-        # Collect member indices for this cluster
-        empty!(members)
-        for i in 1:n
-            if state.assignments[i] == j
-                push!(members, i)
+    # Increment co-assignment counts for all pairs in each cluster, diagonal included
+    first_member = 1
+    @inbounds for c in 1:n_slots
+        for b in first_member:stops[c]
+            column = _psm_index(0, members[b])
+            for a in first_member:b
+                counts[column + members[a]] += one(T)
             end
         end
-
-        # Increment co-assignment counts for all pairs in this cluster
-        nm = length(members)
-        for a in 1:nm
-            ia = members[a]
-            counts[_psm_index(ia, ia)] += one(T)  # diagonal
-            for b in (a+1):nm
-                ib = members[b]
-                counts[_psm_index(ia, ib)] += one(T)
-            end
-        end
+        first_member = stops[c] + 1
     end
 end
 

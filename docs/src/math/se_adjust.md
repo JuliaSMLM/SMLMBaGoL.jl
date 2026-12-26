@@ -24,7 +24,8 @@ The finder estimates ``\tau`` by minimizing the **Kolmogorov–Smirnov** distanc
 empirical CDF of the ``z`` and this reference:
 
 ```math
-\hat{\tau} = \arg\min_{\tau}\ \max_i \left| \frac{i}{n} - \big(1 - e^{-z_{(i)}^2/2}\big) \right|.
+\hat{\tau} = \arg\min_{\tau}\ \max_i \max\left\{ \frac{i}{n} - F(z_{(i)}),\;
+F(z_{(i)}) - \frac{i-1}{n} \right\} .
 ```
 
 ![Scaled-distance distribution at under, correct, and over τ](../assets/se_dist.png)
@@ -68,8 +69,21 @@ Starting below the root can climb through under-merged groupings that are
 self-consistent at a too-small τ. The result reports `start_overmerged=true`
 only when the first E-step has `m(g_start) < g_start` (false without an evaluation).
 When `m(g_start) ≥ g_start`, the finder warns with both values in nm and advises
-a start above the expected τ. `run_bagol(se_adjust=:auto)` adds
-"; start below the root" to its progress note when `start_overmerged=false`.
+a start above the expected τ. `run_bagol(se_adjust=:auto)` stops with an error when
+`start_overmerged=false`, because merged close molecules and a larger τ look the same there.
+
+A start can also be missed by chance, when a field holds few localizations and σ is large. `run_bagol`
+tells the two apart by the scatter within the groups of the first E-step. If every group is one molecule
+and the reported σ miss an extra error of 5 nm, the squared distances to the group means in units of
+``\sqrt{\sigma^2 + (5\,\mathrm{nm})^2}`` follow a chi-square distribution with ``\sum_j 2(n_j - 1)`` degrees of
+freedom, for groups of ``n_j`` localizations. When a scatter as large as the one seen has a probability of
+0.001 or more, the run warns and goes on with the start value, 8 nm.
+
+In simulated fields of 1 to 16 separate molecules with 3 to 10 localizations each and σ of 3 to 15 nm (720
+fields for each extra error), none stopped with an extra error of 0 or 4 nm, 1 with 5 nm, 3 with 6 nm and 24
+with 7 nm. Fields of 1 to 16 hexamers 25 nm wide, whose spots merge, missed the start in 669 of 720; 564
+stopped, and 105 went on with the warning, nearly all of them at σ of 10 nm or more.
+
 For a larger start, call `estimate_se_adjust` directly and pass its estimate as
 a numeric `se_adjust` to `run_bagol`.
 
@@ -100,7 +114,9 @@ when censored, for a 95% confidence interval conditional on that grouping. The
 same grouping supplies `ks_at_hat`, diagnostics and bootstrap censor counts.
 The bootstrap uses the same extending M-step and cap independently in each replicate
 and excludes nonfinite replicate estimates before calculating quantiles;
-`n_boot_censored` counts replicates censored at that cap. The estimator is
+`n_boot_censored` counts replicates censored at that cap. The blocks are tiles of
+`block_um` (1 μm). A field whose pairs fall in fewer than five of them gives no interval
+(`NaN`, with a warning); `n_blocks` is their number. The estimator is
 **isotropic**: it uses one per-localization uncertainty (the reported
 ``\sigma_x``) and a single scalar ``\tau``, so it is intended for data with roughly
 isotropic localization precision.
@@ -115,16 +131,17 @@ isotropic localization precision.
 
 after which the corrected ``\sigma'`` propagates into every precision ``\Lambda_i`` of the
 [collapsed representation](collapsed.md). Set `se_adjust=:auto` to run the finder and apply
-its result, or pass a known number directly. `:auto` throws an `ErrorException`
-before applying a censored result, since the cap is a lower bound that could
+its result, or pass a known number directly. `:auto` never applies
+a censored result, since the cap is a lower bound that could
 over-merge the field. Pass a numeric `se_adjust` (μm), or estimate τ on a subset
 with `estimate_se_adjust`. Uncensored estimates are still applied when unconverged,
 with a progress-line note. The correction
-self-guards against double-applying: data already corrected upstream (metadata
-`sigma_corrected = true`) is skipped, and the finder refuses to run on already-corrected data.
+self-guards against double-applying: [`apply_se_adjust`](@ref) marks its output (metadata
+`sigma_corrected = true`), data so marked is skipped, and the finder refuses to run on it.
 
 ![se_adjust=0 over-splits one emitter; the correction recovers it](../assets/se_prepost.png)
 
 *A single emitter whose reported σ is underestimated. With `se_adjust=0` BaGoL over-splits it
-into three spurious emitters (left); with the estimated ``\hat\tau`` folded in it recovers the
-one true emitter (right) — the visible failure mode the correction removes.*
+into three spurious emitters (left); with the missing error folded in it recovers the one true
+emitter (right). The error added here, labeled ``\hat\tau`` in the figure, is the known one of the
+simulation, not an estimate.*

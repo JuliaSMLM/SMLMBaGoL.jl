@@ -229,7 +229,8 @@ extra declarations. For a recorded archive, touching the spatial model throws
 model and exposure via `spatial=` (e.g. `IntensitySpatial(map, n_locs)` or
 `FlatSpatial(log_area)`). This applies to flat archives too: sampling's field exposure
 share differs from a rebuilt padded area. Unrecorded archives (code 0) retain the legacy
-`FlatSpatial` placeholder. `MotionSpatial` replay is unsupported. The header records the
+`FlatSpatial` placeholder. `MotionSpatial` replay is unsupported, so accumulators of positions
+(`PosteriorImage`, `NNDistHist`) refuse the archive of a run with motion. The header records the
 sampling model (`archive.spatial_model`), but not the model's parameters or exposure.
 
 # Example
@@ -247,6 +248,10 @@ function compute_from_archive(::Type{T}, archive::BaGoLArchive,
     spatial isa MotionSpatial && throw(ArgumentError(
         "MotionSpatial is not supported for archive replay"))
     acc = T(; kwargs...)
+    archive.spatial_model === :motion && acc isa Union{_ImageAcc, NNDistHist} && throw(ArgumentError(
+        "the archive of a run with motion=:linear does not hold the motion model, so $T would get " *
+        "the mean of each emitter's localizations and not its position; run_bagol's own " *
+        "posterior_image uses the position"))
 
     assignments, μs, shapes = read_partition(archive, partition_id)
     n_locs = size(assignments, 1)
@@ -292,17 +297,10 @@ function _reconstruct_state(assignments::Vector{Int16},
         end
     end
 
-    n_active = count(active)
-    N = length(assignments)
     _loc_precs = precompute_loc_precisions(locs)
-    max_K = max(N, 16)
     # The header records the spatial-model kind, but not allocation or K-prior gating.
     # Reconstruction is for accumulator replay; it cannot reproduce a sampling target.
     sp = spatial === nothing ? FlatSpatial(log_area) : spatial
-    return CollapsedState(assignments, clusters, active, n_active,
-                          sp, DMAllocation(),
-                          _uses_poisson_k_prior(sp),
-                          _loc_precs, collect(1:N), Vector{Int}(undef, max_K),
-                          Vector{Float64}(undef, max_K + 1),
-                          similar(assignments), similar(clusters), similar(active))
+    return CollapsedState(assignments, clusters, active, sp, DMAllocation(),
+                          _uses_poisson_k_prior(sp), _loc_precs)
 end

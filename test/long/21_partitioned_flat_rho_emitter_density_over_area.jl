@@ -20,6 +20,13 @@ import SMLMSim
         A = SMLMBaGoL.area(field_box(smld.emitters))
         smld, length(unique(e.track_id for e in smld.emitters)) / A
     end
+    # The learned density is the average over the recorded syncs: final_ρ is one draw, which
+    # scatters by 1/sqrt(K), 15% in the sparse field below.
+    function mean_rho(d)
+        t = d.convergence_trace
+        kept = t.rho[t.iters .> t.burn_in]
+        return sum(kept) / length(kept)
+    end
     learned_rho(smld, mps) = run_bagol(smld; spatial_model=:flat, learn_rho=true,
         max_partition_size=mps, ρ_prior_rate=0.01, n_iterations=4000, burn_in=2000,
         sync_interval=100, verbose=false)[2]
@@ -29,9 +36,10 @@ import SMLMSim
     d100 = learned_rho(smld, 100)
     @test d300.n_partitions > 1
     @test d100.n_partitions > d300.n_partitions
-    @test abs(d300.final_ρ / ρ_true - 1) < 0.30            # P1
-    @test abs(d100.final_ρ / ρ_true - 1) < 0.30
-    @test abs(d300.final_ρ / d100.final_ρ - 1) < 0.20      # P2
+    ρ300, ρ100 = mean_rho(d300), mean_rho(d100)
+    @test abs(ρ300 / ρ_true - 1) < 0.20                    # P1
+    @test abs(ρ100 / ρ_true - 1) < 0.20
+    @test abs(ρ300 / ρ100 - 1) < 0.20                      # P2
 
     # Degenerate (collinear, zero y-extent) field forced into several METIS partitions
     # WITH overlap copies: the update must use every active cluster and every partition
@@ -64,7 +72,6 @@ import SMLMSim
 
     smld_s, ρ_true_s = rho_field(3, 40, 2)                 # sparse, ~3 emitters/μm²
     d_s = learned_rho(smld_s, 300)
-    @test abs(d_s.final_ρ / ρ_true_s - 1) < 0.30           # P3
-    @info "flat ρ test" dense=(ρ_true, d300.final_ρ, d100.final_ρ) sparse=(ρ_true_s,
-        d_s.final_ρ)
+    @test abs(mean_rho(d_s) / ρ_true_s - 1) < 0.20         # P3
+    @info "flat ρ test" dense=(ρ_true, ρ300, ρ100) sparse=(ρ_true_s, mean_rho(d_s))
 end

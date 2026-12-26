@@ -12,7 +12,7 @@
     compute_fov(smld; margin=nothing) -> (x_min, x_max, y_min, y_max)
 
 Compute standard field of view from localizations. Bounds cover all
-localization 1σ circles plus `margin` (μm) on each side.
+localization 1σ circles plus `margin` (μm) on each side. Failed fits (an infinite σ) do not count.
 
 If `margin` is not specified, defaults to 5× median σ.
 
@@ -20,7 +20,7 @@ Use this to set consistent bounds for `run_bagol(; posterior_xlim, posterior_yli
 and `render_report(; fov=...)`.
 """
 function compute_fov(smld::SMLMData.SMLD; margin::Union{Nothing, Real} = nothing)
-    emitters = smld.emitters
+    emitters = filter(!_failed_fit, smld.emitters)     # an infinite σ has no circle
     x_min = minimum(e.x - e.σ_x for e in emitters)
     x_max = maximum(e.x + e.σ_x for e in emitters)
     y_min = minimum(e.y - e.σ_y for e in emitters)
@@ -191,7 +191,10 @@ function _compute_calibration(
     true_positions::Vector{Tuple{Float64, Float64}},
     assignments::Vector{Int}
 )
+    # One entry per matched emitter, in the same order in all three (μm)
     mahal_d2 = Float64[]
+    expected_error = Float64[]           # root mean square distance its covariance states
+    actual_error = Float64[]
     for (i, j) in enumerate(assignments)
         j == 0 && continue
         e = emitters[i]
@@ -205,10 +208,12 @@ function _compute_calibration(
         det > 0 || continue
         d2 = (σ_yy * dx^2 - 2 * σ_xy * dx * dy + σ_xx * dy^2) / det
         push!(mahal_d2, d2)
+        push!(expected_error, sqrt(σ_xx + σ_yy))
+        push!(actual_error, hypot(dx, dy))
     end
 
     if isempty(mahal_d2)
-        return (mahal_d2=Float64[], scale_factor=NaN,
+        return (; mahal_d2, expected_error, actual_error, scale_factor=NaN,
                 coverage_1σ=NaN, coverage_2σ=NaN, coverage_3σ=NaN,
                 expected_1σ=1 - exp(-0.5), expected_2σ=1 - exp(-2.0),
                 expected_3σ=1 - exp(-4.5))
@@ -221,10 +226,40 @@ function _compute_calibration(
     coverage_2σ = count(d -> d ≤ 4.0, mahal_d2) / n
     coverage_3σ = count(d -> d ≤ 9.0, mahal_d2) / n
 
-    return (mahal_d2=mahal_d2, scale_factor=scale_factor,
+    return (; mahal_d2, expected_error, actual_error, scale_factor,
             coverage_1σ=coverage_1σ, coverage_2σ=coverage_2σ, coverage_3σ=coverage_3σ,
             expected_1σ=1 - exp(-0.5), expected_2σ=1 - exp(-2.0),
             expected_3σ=1 - exp(-4.5))
+end
+
+# ============================================================================
+# True emitters per partition
+# ============================================================================
+
+"""
+    _true_partition_k(locs, partition_ids, n_partitions) -> Vector{Int}
+
+Number of true emitters in each partition, from localizations whose `track_id` names their
+emitter: an emitter belongs to the partition that holds most of its localizations. Empty when
+that is unknown.
+"""
+function _true_partition_k(locs::Vector{<:SMLMData.AbstractEmitter}, partition_ids::Vector{Int},
+                           n_partitions::Int)
+    length(locs) == length(partition_ids) && any(e -> e.track_id != 0, locs) || return Int[]
+    n_locs = Dict{Tuple{Int, Int}, Int}()            # by emitter and partition
+    for (e, p) in zip(locs, partition_ids)
+        (e.track_id == 0 || p == 0) && continue
+        n_locs[(e.track_id, p)] = get(n_locs, (e.track_id, p), 0) + 1
+    end
+    home = Dict{Int, Tuple{Int, Int}}()              # emitter => (localizations, -partition)
+    for ((id, p), n) in n_locs
+        home[id] = max(get(home, id, (0, 0)), (n, -p))
+    end
+    k = zeros(Int, n_partitions)
+    for (_, p) in values(home)
+        k[-p] += 1
+    end
+    return k
 end
 
 # ============================================================================
@@ -288,7 +323,10 @@ Compute standard analysis report from BaGoL results.
 Returns metrics for convergence assessment, cluster statistics, and emitter output.
 
 # Category 2 (with GT): when `true_positions` is provided
-Adds matching metrics (Jaccard, RMSE, F1), calibration, and oracle comparison.
+Adds matching metrics (Jaccard, RMSE, F1), calibration, and oracle comparison. With `locs_smld`
+whose `track_id`s name the true emitters, also the number of true emitters per partition
+(`true_partition_k`, beside `partition_k`). Failed fits (an infinite σ_x or σ_y) in `locs_smld` are not
+counted, as `run_bagol` leaves them out.
 
 # Returns
 NamedTuple with all computed metrics. Pass to `write_report()` for disk output,
@@ -304,6 +342,13 @@ function compute_report(
 )
     emitters = result_smld.emitters
     n_emitters = diagnostics.n_emitters
+    # Failed fits, which `run_bagol` left out, are not counted here either
+    partition_ids = diagnostics.partition_ids
+    if locs_smld !== nothing && any(_failed_fit, locs_smld.emitters)
+        rows = findall(!_failed_fit, locs_smld.emitters)
+        length(partition_ids) == length(locs_smld.emitters) && (partition_ids = partition_ids[rows])
+        locs_smld = _smld_rows(locs_smld, rows)
+    end
     n_locs = locs_smld !== nothing ? length(locs_smld.emitters) : 0
 
     nn_dists = _nn_distances(emitters)
@@ -366,6 +411,9 @@ function compute_report(
 
     gt_nn_dists = _nn_distances(true_positions)
 
+    true_partition_k = locs_smld === nothing ? Int[] :
+        _true_partition_k(locs_smld.emitters, partition_ids, diagnostics.n_partitions)
+
     gt_fields = (
         k_true = n_true,
         n_matched = n_matched,
@@ -377,6 +425,7 @@ function compute_report(
         rmse_oracle = oracle_rmse,
         calibration = calibration,
         gt_nn_distances = gt_nn_dists,
+        true_partition_k = true_partition_k,
     )
 
     return merge(base, gt_fields)
@@ -393,7 +442,8 @@ Write standard report files to disk. No plotting dependencies required.
 
 Creates:
 - `summary.txt` — human-readable summary
-- `emitters.csv` — emitter positions and uncertainties
+- `emitters.csv` — one line per emitter: position and standard deviations (μm), covariance
+  (μm²), number of localizations
 - `metrics.json` — machine-readable metrics (if GT available)
 - `posterior_image.png` — posterior density image (if available)
 """
@@ -484,9 +534,10 @@ end
 
 function _write_emitters_csv(report, path)
     open(path, "w") do io
-        println(io, "x_um,y_um,sigma_x_um,sigma_y_um,sigma_xy,photons")
+        # run_bagol's emitters hold their number of localizations in the field `photons`
+        println(io, "x_um,y_um,sigma_x_um,sigma_y_um,sigma_xy,n_localizations")
         for e in report.emitters
-            println(io, "$(e.x),$(e.y),$(e.σ_x),$(e.σ_y),$(e.σ_xy),$(e.photons)")
+            println(io, "$(e.x),$(e.y),$(e.σ_x),$(e.σ_y),$(e.σ_xy),$(round(Int, e.photons))")
         end
     end
     println("Saved: $path ($(length(report.emitters)) emitters)")

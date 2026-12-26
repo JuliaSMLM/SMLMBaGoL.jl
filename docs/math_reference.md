@@ -74,7 +74,7 @@ BaGoL supports three spatial targets:
 - `spatial_model=:locmix` (default): no explicit prior on $K$; $K$ is regularized by the count model. Its per-emitter factor depends on how the field is partitioned (Section 4.1).
 - `spatial_model=:flat`: $K \sim \text{Poisson}(\rho A)$ with a flat spatial prior over area $A$.
 
-`:locmix` (default) normalizes its position prior per partition, so its output depends on the partitioning (dense fields, where precision-DBSCAN percolates into large partitions, are under-counted; measured on matched simulations). `:ipp` is partition-invariant and calibrated for dense fields, but under-splits isolated structures (rulers, origami, single-structure fields), where `:locmix` is the better choice.
+`:locmix` (default) normalizes its position prior per partition, so its output depends on the partitioning (dense fields, where precision-DBSCAN percolates into large partitions, are under-counted; measured on matched simulations). `:ipp` is partition-invariant and calibrated for dense fields, but can count a structure alone in its field high: up to 13% in simulated grids with spots 5σ apart, within 1% at 10σ. For close spots `:locmix` is the better choice.
 
 $$n_k \mid \mu, \alpha \stackrel{\text{iid}}{\sim} \text{NegBin}(\alpha,\; p), \quad p = \frac{\alpha}{\alpha+\mu}$$
 
@@ -130,7 +130,7 @@ the density), and there is no $K$ prior. The posterior of a field therefore depe
 is cut: isolated pairs grouped into larger chains resolve worse, and dense fields, where
 DBSCAN percolates into METIS chunks of hundreds of localizations, undercount. `:locmix`
 stays the default, with this dependence documented; `:ipp` is the partition-invariant option,
-which under-splits isolated structures (rulers, origami), where `:locmix` is the better choice.
+which can count a structure alone in its field high: up to 13% in simulated grids with spots 5σ apart, within 1% at 10σ. For close spots `:locmix` is the better choice.
 
 ### 4.2 Flat legacy target
 
@@ -287,8 +287,8 @@ Gaussian velocity), as for every `spatial_model`; this is logged once per run.
 
 **Known limits.** The per-emitter factor $\rho g$ is the density of independent emitters at the
 observed density: dense random fields are calibrated, but isolated designed structures
-(rulers, origami, sparse oligomers) resolve somewhat worse than under the default locmix
-model, and the flat Occam volume factor $-\tfrac12\log|\Lambda_k|$ still penalizes splitting
+(rulers, origami) can be counted high when their spots are about 5σ apart, more than under the
+default locmix model, and the flat Occam volume factor $-\tfrac12\log|\Lambda_k|$ still penalizes splitting
 co-located emitters. `spatial_model=:locmix` selects that default prior.
 
 **Diagnostics.** `IPPTarget(map)` returns a labeled target, including $-\log K!$,
@@ -400,8 +400,12 @@ Evaluate $\log\pi_{\text{locmix}}(\theta)$ on a 2D grid ($3\sigma_{\max}$ margin
 | Move | Probability | Function | $K$ change |
 |------|-------------|----------|-----------|
 | Gibbs allocation sweep | 50% | `gibbs_allocation_sweep!` | Fixed |
-| Split/merge | 25% | `propose_split_merge!` | $\pm 1$ |
+| Split/merge | 25% $\times \max(1, \mathrm{round}(N/10\mu))$ | `propose_split_merge!` | $\pm 1$ |
 | Birth/death | 25% $\times$ `n_bd_substeps` | `propose_birth_death!` | $\pm 1$ |
+
+**Split/merge burst:** When split/merge is selected, one attempt is made per ten emitters expected in the piece
+($N/\mu$), at least one, so that a wrongly split emitter is offered its merge equally often at any piece size.
+$\mu$ is fixed during the burst; the number must not follow the current $K$.
 
 **BD burst:** When birth/death is selected, `n_bd_substeps` (default 5) sequential BD attempts are made.
 
@@ -414,16 +418,45 @@ proposes from the spatial predictive and applies an MH correction for the DM
 factor. Under `allocation_model=:decoupled`, the correction is 1. Sole
 occupants are skipped to maintain $K$.
 
-**Code:** `gibbs_allocation_sweep!` in `src/collapsed_moves.jl`.
+**Clusters that are not weighed.** Most clusters are too far from a localization to take it. A cluster $k$ is left
+out when an upper bound on its weight is below $e^{-50}$ of the weight $w_{\text{ref}}$ of one cluster that is
+weighed, the one the localization was just taken from. With a flat position prior the predictive is a normal density,
+
+$$w_k = \mathcal N(\delta;\,0,\,S), \qquad S = \Sigma_l + \Lambda_k^{-1}, \qquad \delta = d_l - \hat\theta_k .$$
+
+$S \succeq \Sigma_l$ gives $|S| \ge |\Sigma_l|$, and the x-y part of $\delta$, of length $d$, gives
+$\delta^\top S^{-1}\delta \ge d^2/(s_l + s_k)$ for any $s_l$, $s_k$ no smaller than the largest variance of the x-y
+blocks of $\Sigma_l$ and $\Lambda_k^{-1}$. The code takes the largest sum of absolute values along a row, which is
+such a bound for unequal and correlated uncertainties too (Gershgorin). Under `:ipp` and `:locmix` the weight carries
+the ratio of prior densities $g(\hat\theta_{k \cup l})/g(\hat\theta_k) \le e^{h_k}$, with
+$h_k = \max\log g - \log g(\hat\theta_k)$; $h_k = 0$ under `:flat`. In $D$ dimensions, then,
+
+$$\log w_k \le -\tfrac D2\log 2\pi - \tfrac12\log|\Sigma_l| + h_k - \frac{d^2}{2(s_l+s_k)},$$
+
+and the cluster is left out when the right side is below $\log w_{\text{ref}} - 50$.
+
+**Why the target is unchanged.** At most 32767 clusters exist (labels are 16-bit), so those left out hold less than
+$32767\,e^{-50} = 6\times10^{-18}$ of the summed weight. That is below the rounding of the sum itself,
+$2^{-53} = 1.1\times10^{-16}$, so the draw is the draw over all clusters to within that rounding. The 50 is this
+requirement and not a tuned number: $53\log 2 + \log 32767 = 47.1$. The bound is a statement about the exact weights.
+For a localization whose covariance is almost singular the computed weights are themselves dominated by rounding, with or
+without the rule: at uncertainties of 10 nm, above a correlation of about $1 - 10^{-5}$ for a position of 50 μm, and
+earlier for larger positions or smaller uncertainties. When the reference explains the localization badly the bound
+moves out with it, up to weighing every cluster. Birth/death uses the same rule for the choice of a destination. Linear-motion and
+multi-cue clusters have no such bound here and are always weighed.
+
+**Code:** `gibbs_allocation_sweep!`, `_near_clusters!` and `_position_bound` in `src/collapsed_moves.jl`.
 
 ### 7.2 Split/Merge --- see [split-merge.md](split-merge.md)
 
-The MH log ratio contains:
+Two neighboring localizations are drawn from the data alone. In one cluster, they seed a split
+of it; in two, a merge of the two. The draw is the same in both directions and cancels. The MH
+log ratio of a split contains (a merge takes its negative):
 
-$$\log\alpha = \Delta_{\text{spatial}} + \Delta_{\text{partition}} + \Delta_{\text{proposal}} + \Delta_{\text{count}} + \Delta_{K\text{-prior}} + \Delta_{\text{move-type}}$$
+$$\log\alpha = \Delta_{\text{spatial}} + \Delta_{\text{partition}} + \Delta_{\text{count}} + \Delta_{K\text{-prior}} + \Delta_{K!} - \log q_{\text{scan}}$$
 
-where $\Delta_{\text{spatial}}$ is computed with `spatial_ml` and
-$\Delta_{K\text{-prior}}$ is:
+where $q_{\text{scan}}$ is the density of the final restricted Gibbs scan,
+$\Delta_{\text{spatial}}$ is computed with `spatial_ml` and $\Delta_{K\text{-prior}}$ is:
 
 $$\Delta_{K\text{-prior}} =
 \begin{cases}
@@ -433,9 +466,10 @@ $$\Delta_{K\text{-prior}} =
 
 ### 7.3 Birth/Death --- see [birth-death.md](birth-death.md)
 
-The MH log ratio is the same as split/merge except there is no
-$\Delta_{\text{move-type}}$ term. Destination choices use `spatial_pred` so
-birth/death follows the selected spatial target.
+The MH log ratio has the same target terms as split/merge; its proposal term
+$\Delta_{\text{proposal}}$ holds the choice of the localization or singleton and of the
+destination. Destination choices use `spatial_pred` so birth/death follows the selected
+spatial target.
 
 ### 7.4 Hierarchical Updates ($\mu$, $\alpha$, and flat/ipp $\rho$)
 
@@ -467,8 +501,7 @@ $\Delta_{\text{count}}$ term of the K-moves). Using the per-cluster product ther
 inject a spurious $P_{\text{DM}}(\gamma{=}\alpha)$ factor (a shape-dependent bias,
 $\sim1.4$ nats measured). $\mu$ needs no such branch: it enters only the count model
 (the DM factor is $\mu$-independent). **Code:** the
-`allocation_model===:dm && gamma===nothing` branch in
-`_update_shape_collapsed`/`_update_shape_collapsed_global!`.
+`allocation_model===:dm && gamma===nothing` branch in `_update_shape_collapsed_global!`.
 
 **Hyperpriors:** $\mu \sim \text{Gamma}(2, 5)$, $\alpha \sim \text{Gamma}(2, 1)$.
 The bare `run_bagol` and `run_collapsed_chain` keywords `μ_prior_shape`, `μ_prior_scale`,
@@ -490,19 +523,21 @@ $\rho \mid z \sim \text{Gamma}(a+\sum_i K_i,\, 1/(b+\sum_i A_i'))$, with $K_i$ a
 active clusters of partition $i$ (no overlap masking: halo copies carry their own area
 share) and $\sum_i A_i'$ the exposure, so $\rho$ is the emitter density. Summing the
 padded, floored, overlapping partition areas instead biases it low (the floor caps it
-near $1/(\mu\,9\pi\sigma^2)$). The default prior $\text{Gamma}(2,1)$ acts as
-$1\,\mu\text{m}^2$ of pseudo-area: negligible on whole cells, material below a few
-$\mu\text{m}^2$ (set the bare `run_bagol` keyword `ρ_prior_rate` on small fields;
-it is not a `BaGoLConfig` field). A zero-extent field falls back to
-the old areas with a warning; `k_prior=:none`, locmix and the single-chain path
-(`run_collapsed_chain`) are unchanged. For `LocmixSpatial`,
-$\rho$ is not part of the target and remains at its initialized value in
-diagnostics.
+near $1/(\mu\,9\pi\sigma^2)$). The default prior is $\text{Gamma}(2, b)$ with
+$b = 300\,\sigma^2$ ($\sigma^2$ the median of $\sigma_x\sigma_y$ over the localizations;
+$0.03\,\mu\text{m}^2$ at $\sigma = 10$ nm), an area without emitters in units of the
+localization uncertainty. It is negligible on fields of many emitters. It cannot be scaled
+with the field instead: the bounding box of one lone emitter is its own scatter, and a rate
+proportional to that box lets the density run up and splits the emitter. Set another rate
+with the `run_bagol` keyword `ρ_prior_rate` (not a `BaGoLConfig` field). A zero-extent field
+falls back to the padded partition areas with a warning. `k_prior=:none` and locmix have no
+$\rho$ in the target, and the single-chain path (`run_collapsed_chain`) uses its own padded
+area as the exposure. For `LocmixSpatial`,
+$\rho$ is not part of the target, and the diagnostics report `NaN` for it.
 
-**Code:** `_update_mu_collapsed_global!`, `_update_shape_collapsed_global!` (the
-$N$-step adaptive bursts the chain uses), `_update_rho_collapsed_global!`, and
-the single-step per-state `_update_mu_collapsed`/`_update_shape_collapsed` in
-`src/hierarchical.jl`.
+**Code:** `_update_mu_collapsed_global!`, `_update_shape_collapsed_global!` ($N$-step
+adaptive bursts in `run_bagol`, one step of fixed size in `run_collapsed_chain`) and
+`_update_rho_collapsed_global!` in `src/hierarchical.jl`.
 
 ---
 
@@ -510,9 +545,13 @@ the single-step per-state `_update_mu_collapsed`/`_update_shape_collapsed` in
 
 ### 8.1 Dahl consensus (preferred default)
 
-$$z_{\text{Dahl}} = \arg\min_t \sum_{i<j}\left(\mathbf{1}[z_i^t = z_j^t] - \text{PSM}_{ij}\right)^2$$
+$$z_{\text{Dahl}} = \arg\min_t \sum_{i<j}\left(\mathbf{1}[z_i^t = z_j^t] - \text{PSM}_{ij}\right)^2
+= \arg\min_t \sum_{i<j,\; z_i^t = z_j^t}\left(1 - 2\,\text{PSM}_{ij}\right),$$
 
-**Code:** `estimate_dahl(samples, locs, psm)` in `src/mapn.jl`.
+since the two sums differ by $\sum_{i<j}\text{PSM}_{ij}^2$, which is the same for every sample. The second runs over
+the pairs within clusters only. Samples closer than the rounding of the sums are ranked by the first.
+
+**Code:** `estimate_dahl(samples, locs, psm)`, `_closest_to_psm` in `src/mapn.jl`.
 
 ### 8.2 Overlap-Hungarian matching
 
@@ -553,6 +592,10 @@ Under-splitting $\to$ higher $\mu/\alpha$ $\to$ count model shifts toward lower 
 
 ### 9.4 Merge DB guard (Fix A) and the peak-K vs Dahl distinction (2026-07-02)
 
+*The present move (Section 7.2) draws the two seeds first and lets them decide between split and
+merge, so the case this guard handled cannot arise and the guard is gone. The record stays
+because the results below were made with it.*
+
 **Fix A --- merge detailed-balance seed-compatibility guard.** A merge draws two reverse-split
 seeds with no one-per-cluster constraint; when both land in the same pre-merge cluster
 (`is_in_b[1]`), no reverse split can recreate that seed pair, so the true reverse density is $0$.
@@ -581,7 +624,7 @@ gates use Dahl, not peak-K.**
 ## 10. Partitioned BaGoL
 
 Precision-weighted DBSCAN partitioning, optional bridge refinement, parallel
-chains per partition, boundary deduplication via Hungarian matching. See
+chains per partition, one list of emitters from the partitions' lists (Section 10.3). See
 `src/partition.jl`, `src/partitioned.jl`.
 
 ### 10.1 Precision-weighted DBSCAN
@@ -617,10 +660,27 @@ plain-DBSCAN behavior.
 ### 10.3 Oversized partitions and overlap
 
 Clusters larger than `max_partition_size` are split by METIS on a
-precision-weighted kNN graph. Optional overlap localizations are added around
-sub-partition boundaries so local chains have spatial context. Emitters
-primarily supported by overlap localizations are discarded during final
-partition merge.
+precision-weighted kNN graph. Optional overlap localizations (copies of a
+neighbor's) are added around sub-partition boundaries so local chains have
+spatial context. A piece reports the emitters most of whose
+localizations are core in it.
+
+Near a cut that rule can report an emitter twice or not at all. Two estimates
+from different pieces, made from the localization sets $S_a$ and $S_b$, are of one
+emitter when their distance is below $2\sqrt{\operatorname{tr}C_a + \operatorname{tr}C_b}$
+and, with $H$ the localizations that both pieces hold,
+
+$$|S_a \cap S_b| > \tfrac12\, |(S_a \cup S_b) \cap H| .$$
+
+Without copies ($H$ empty) the distance alone decides, and it must also be below
+`partition_sigma` times the median uncertainty. An emitter that both
+report, or neither, is computed again from $S_a \cup S_b$: number, position and
+covariance are those of Section 5.5 for that set, so a localization that both
+estimates used counts once. An emitter that neither reports is returned only if
+most of $S_a \cup S_b$ is in no reported emitter.
+
+**Code:** `_flag_cuts!` in `src/partition.jl`; `match_across_partitions` and
+`combine_partitions` in `src/partitioned.jl`.
 
 ---
 

@@ -392,7 +392,8 @@ end
     LocmixGrid
 
 Precomputed log-density of the 2D localization mixture prior on a grid.
-`log_density` is an `ny × nx` matrix of `log P(θ)` values.
+`log_density` is an `ny × nx` matrix of `log P(θ)` values and `log_max` the largest of them,
+which bounds the interpolated density.
 """
 struct LocmixGrid
     log_density::Matrix{Float64}  # ny × nx
@@ -402,6 +403,9 @@ struct LocmixGrid
     dy::Float64
     nx::Int
     ny::Int
+    log_max::Float64
+    LocmixGrid(log_density, x0, y0, dx, dy, nx, ny) =
+        new(log_density, x0, y0, dx, dy, nx, ny, maximum(log_density))
 end
 
 """
