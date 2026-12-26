@@ -17,6 +17,8 @@ the following before running:
 - **Input** — a `SMLMData.SMLD` (e.g. a `BasicSMLD`) of 2D fitted localizations
   (`Emitter2DFit`), or a `Vector{Emitter2DFit}` together with a `camera`. Each localization
   must carry its fitted uncertainty `σ_x`, `σ_y` — that precision is what BaGoL groups by.
+  A localization with an infinite `σ_x` or `σ_y`, as fitters mark a failed fit, is left out with a
+  warning that counts them. Other impossible values (`NaN`, `σ ≤ 0`, an invalid `σ_xy`) stop the run.
 - **Cleaned input** — spurious detections and multi-emitter fits (one localization standing
   for two or more emitters) should be removed in preprocessing first; BaGoL assumes each
   localization is a real observation of a single emitter.

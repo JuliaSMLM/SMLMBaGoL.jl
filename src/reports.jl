@@ -12,7 +12,7 @@
     compute_fov(smld; margin=nothing) -> (x_min, x_max, y_min, y_max)
 
 Compute standard field of view from localizations. Bounds cover all
-localization 1σ circles plus `margin` (μm) on each side.
+localization 1σ circles plus `margin` (μm) on each side. Failed fits (an infinite σ) do not count.
 
 If `margin` is not specified, defaults to 5× median σ.
 
@@ -20,7 +20,7 @@ Use this to set consistent bounds for `run_bagol(; posterior_xlim, posterior_yli
 and `render_report(; fov=...)`.
 """
 function compute_fov(smld::SMLMData.SMLD; margin::Union{Nothing, Real} = nothing)
-    emitters = smld.emitters
+    emitters = filter(!_failed_fit, smld.emitters)     # an infinite σ has no circle
     x_min = minimum(e.x - e.σ_x for e in emitters)
     x_max = maximum(e.x + e.σ_x for e in emitters)
     y_min = minimum(e.y - e.σ_y for e in emitters)
@@ -325,7 +325,8 @@ Returns metrics for convergence assessment, cluster statistics, and emitter outp
 # Category 2 (with GT): when `true_positions` is provided
 Adds matching metrics (Jaccard, RMSE, F1), calibration, and oracle comparison. With `locs_smld`
 whose `track_id`s name the true emitters, also the number of true emitters per partition
-(`true_partition_k`, beside `partition_k`).
+(`true_partition_k`, beside `partition_k`). Failed fits (an infinite σ_x or σ_y) in `locs_smld` are not
+counted, as `run_bagol` leaves them out.
 
 # Returns
 NamedTuple with all computed metrics. Pass to `write_report()` for disk output,
@@ -341,6 +342,13 @@ function compute_report(
 )
     emitters = result_smld.emitters
     n_emitters = diagnostics.n_emitters
+    # Failed fits, which `run_bagol` left out, are not counted here either
+    partition_ids = diagnostics.partition_ids
+    if locs_smld !== nothing && any(_failed_fit, locs_smld.emitters)
+        rows = findall(!_failed_fit, locs_smld.emitters)
+        length(partition_ids) == length(locs_smld.emitters) && (partition_ids = partition_ids[rows])
+        locs_smld = _smld_rows(locs_smld, rows)
+    end
     n_locs = locs_smld !== nothing ? length(locs_smld.emitters) : 0
 
     nn_dists = _nn_distances(emitters)
@@ -404,7 +412,7 @@ function compute_report(
     gt_nn_dists = _nn_distances(true_positions)
 
     true_partition_k = locs_smld === nothing ? Int[] :
-        _true_partition_k(locs_smld.emitters, diagnostics.partition_ids, diagnostics.n_partitions)
+        _true_partition_k(locs_smld.emitters, partition_ids, diagnostics.n_partitions)
 
     gt_fields = (
         k_true = n_true,

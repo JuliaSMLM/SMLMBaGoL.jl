@@ -95,6 +95,8 @@ Two localizations are neighbors if `||p_i - p_j|| / (σ_i + σ_j) < partition_si
   count is below this fraction of the cluster's median neighbor count.
 - `min_split_size=3`: Minimum core component size retained by bridge refinement.
 
+Every localization must have a finite position and a finite σ above 0 (ArgumentError otherwise).
+
 # Returns
 - `partitions`: Vector of Partition for valid clusters
 - `skipped`: Vector of Partition for skipped oversized clusters
@@ -118,6 +120,7 @@ function partition_locs(
     if isempty(locs)
         return Partition{E}[], Partition{E}[]
     end
+    _require_valid_fits(locs, "partition_locs")      # one infinite σ would join the whole field
     isinf(partition_sigma) && (max_size = typemax(Int))    # no partitioning: no cuts either
 
     # Auto boundary margin: scale with partition_sigma (partition gap ≈ partition_sigma*(σ_i+σ_j))

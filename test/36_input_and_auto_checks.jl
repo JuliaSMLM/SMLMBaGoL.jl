@@ -14,7 +14,7 @@ function checks_field(sites, n; σ = 0.01, photons = 1000.0)
     return SMLMSim.apply_noise(truth, σ * sqrt(photons))
 end
 
-@testset "failed fits are refused at entry" begin
+@testset "impossible fits are refused at entry" begin
     Random.seed!(1)
     smld = checks_field([(1 + 0.2i, 1 + 0.2j) for i in 1:3 for j in 1:3], 10)
     with(l) = SMLMData.BasicSMLD(vcat(smld.emitters[1:4], l, smld.emitters[5:end]),
@@ -22,9 +22,9 @@ end
     fit(; x = 1.3, σx = 0.01, σy = 0.01, σxy = 0.0) =
         SMLMData.Emitter2DFit{Float64}(x, 1.3, 1000.0, 0.0, σx, σy, 0.0, 0.0; σ_xy = σxy)
     kw = (; n_iterations = 50, burn_in = 10, verbose = false, posterior_pixel_size = 0.0)
-    for bad in (fit(σx = NaN), fit(σy = Inf), fit(σx = 0.0), fit(σy = -0.01), fit(x = NaN),
+    for bad in (fit(σx = NaN), fit(σy = NaN), fit(σx = 0.0), fit(σy = -0.01), fit(x = NaN),
                 fit(x = Inf), fit(σxy = 2e-4)), model in (:locmix, :ipp)
-        @test_throws r"1 of 91 localizations are failed fits; the first is index 5" run_bagol(
+        @test_throws r"1 of 91 localizations are not valid fits; the first is index 5" run_bagol(
             with(bad); spatial_model = model, kw...)
     end
     nan = with(fit(σx = NaN))
@@ -35,8 +35,8 @@ end
     bare(σ) = SMLMData.BasicSMLD([SMLMData.Emitter2DFit{Float64}(e.x, e.y, e.photons, e.bg,
         σ, σ, 0.0, 0.0; frame = e.frame) for e in smld.emitters], smld.camera, smld.n_frames, 1)
     @test length(run_bagol(bare(0.0); se_adjust = 0.01, kw...)[1].emitters) ≥ 9
-    @test_throws r"90 of 90 localizations are failed fits" run_bagol(bare(0.0); kw...)
-    @test_throws r"90 of 90 localizations are failed fits" run_bagol(bare(-0.01);
+    @test_throws r"90 of 90 localizations are not valid fits" run_bagol(bare(0.0); kw...)
+    @test_throws r"90 of 90 localizations are not valid fits" run_bagol(bare(-0.01);
         se_adjust = 0.01, kw...)
 end
 

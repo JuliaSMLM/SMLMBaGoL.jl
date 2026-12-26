@@ -19,6 +19,9 @@ run_bagol(locs::Vector{<:SMLMData.Emitter2DFit}; camera, kwargs...)   # also acc
 run_bagol(smld, cfg::BaGoLConfig)                                      # config-struct form (integrated pipeline)
 ```
 
+Localizations with an infinite `σ_x` or `σ_y` (failed fits) are left out with a warning; other impossible
+values throw an `ArgumentError`.
+
 Runs the full partitioned pipeline (precision-weighted DBSCAN → per-partition collapsed
 Gibbs → boundary dedup → MAP-N). Returns the grouped emitters as an SMLD plus diagnostics.
 The field `photons` of a returned emitter holds its number of localizations, not photons

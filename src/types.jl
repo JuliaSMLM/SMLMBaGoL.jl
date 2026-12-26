@@ -17,7 +17,7 @@ struct BaGoLDiagnostics
     n_partitions::Int  # 1 for non-partitioned runs
     cluster_sizes::Vector{Int}  # active cluster sizes from final state (what Gamma was fit to)
     partition_k::Vector{Int}    # emitters returned per partition (sums to n_emitters)
-    partition_ids::Vector{Int}  # partition in which each localization is core (0 = unassigned)
+    partition_ids::Vector{Int}  # partition in which each localization is core (0 = unassigned, such as a failed fit)
     # Σ over recorded iterations of each cluster's posterior density integrated over each pixel
     # (emitters per pixel; ÷ (n_iterations − burn_in) for the expected count per pixel)
     posterior_image::Union{Nothing, NamedTuple{(:image, :edges_x, :edges_y, :pixel_size), Tuple{Matrix{Float64}, Vector{Float64}, Vector{Float64}, Float64}}}

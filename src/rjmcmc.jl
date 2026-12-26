@@ -312,11 +312,13 @@ n_j ~ NegBin(shape, shape/(shape + μ)) localizations per emitter (mean μ), whe
 - `BaGoLDiagnostics`: n_emitters, posterior_k (histogram of the field's total K over recorded
   iterations: `posterior_k[k+1]` iterations with total K = k; clusters weighted by core fraction),
   acceptance_rates, final parameters; `partition_ids[i]` is the partition in which
-  localization i is core (a neighbor's overlap copy does not relabel it)
+  localization i is core (a neighbor's overlap copy does not relabel it; 0 for a localization
+  that is in none, such as a failed fit)
 
-Input must be 2D: localizations that carry a z coordinate are refused (ArgumentError). So are
-failed fits: a position that is not finite, a σ that is not finite and positive, or a σ_xy
-that makes the covariance invalid. The message gives their count and the first index.
+A localization with an infinite σ_x or σ_y, as fitters mark a failed fit, is left out, and a
+warning counts them. Other impossible input is refused (ArgumentError): localizations that carry
+a z coordinate, a position that is not finite, a σ that is NaN, zero or negative, or a σ_xy that
+makes the covariance invalid. The message gives their count and the first index.
 
 Reproducible: `Random.seed!(s)` before the call fixes the result whatever the number of
 threads, since each partition chain draws from its own stream, seeded from one draw of the
@@ -548,9 +550,20 @@ function _run_bagol_collapsed(
         throw(ArgumentError("rho must be positive when provided (got $rho)"))
     end
 
+    _require_2d(smld.emitters, "run_bagol")
+    # Failed fits are left out here, so everything below sees the other rows only; what is given
+    # or returned per localization keeps the rows of the input.
+    n_input = length(smld.emitters)
+    kept_rows = _rows_without_failed_fits(smld.emitters, "run_bagol")
+    if kept_rows !== nothing
+        smld = _smld_rows(smld, kept_rows)
+        if !(se_adjust isa Symbol)
+            τx, τy = _resolve_tau(se_adjust, n_input)
+            se_adjust = (τx[kept_rows], τy[kept_rows])
+        end
+    end
     locs = smld.emitters
     camera = smld.camera
-    _require_2d(locs, "run_bagol")
     _require_valid_fits(locs, "run_bagol"; zero_sigma=true)
 
     # Progress logging: write directly to file (bypasses stdout buffering)
@@ -1184,11 +1197,17 @@ function _run_bagol_collapsed(
         end
     end
 
+    input_partition_ids = loc_partition_ids
+    if kept_rows !== nothing
+        input_partition_ids = zeros(Int, n_input)            # 0 for the failed fits
+        input_partition_ids[kept_rows] = loc_partition_ids
+    end
+
     # Build diagnostics
     diagnostics = BaGoLDiagnostics(
         length(merged_emitters), posterior_k, acceptance_rates,
         μ, current_shape, _reported_rho(states[1], ρ), n_partitions, cluster_sizes, partition_k,
-        loc_partition_ids, post_img, _se_tau,
+        input_partition_ids, post_img, _se_tau,
         (; iters=trace_iters, K=trace_K, mu=trace_mu, shape=trace_shape, rho=trace_rho, burn_in=burn_in),
         _se_finder, _motion_diag, field_k_trace
     )

@@ -49,10 +49,35 @@ function _require_2d(locs::AbstractVector, caller::AbstractString)
     _throw_3d(bad, caller)
 end
 
+# A fit that measured nothing, as fitters such as GaussMLE mark it.
+_failed_fit(l) = l.σ_x == Inf || l.σ_y == Inf
+
+"""
+    _rows_without_failed_fits(locs, caller) -> Union{Nothing, Vector{Int}}
+
+Internal: the rows of `locs` that are not marked as failed fits (an infinite σ_x or σ_y), or
+`nothing` when that is all of them. One warning counts the rows left out, as SMLMFrameConnection
+does, and says so when they are more than a tenth.
+"""
+function _rows_without_failed_fits(locs::AbstractVector, caller::AbstractString)
+    any(_failed_fit, locs) || return nothing
+    keep = findall(!_failed_fit, locs)
+    n, left_out = length(locs), length(locs) - length(keep)
+    many = 10 * left_out > n ? " That is more than a tenth of them: check the fits." : ""
+    @warn "$caller: $left_out of $n localizations left out: their σ_x or σ_y is infinite, as a " *
+          "fitter marks a failed fit.$many"
+    return keep
+end
+
+# `smld` with only these rows; its metadata is shared.
+_smld_rows(smld::SMLMData.SMLD, rows) = SMLMData.BasicSMLD(smld.emitters[rows], smld.camera,
+    smld.n_frames, smld.n_datasets,
+    hasproperty(smld, :metadata) ? smld.metadata : Dict{String, Any}())
+
 """
     _require_valid_fits(locs, caller; zero_sigma=false)
 
-Internal: refuse failed fits at the entry points. Every position must be finite, every σ
+Internal: refuse other impossible fits at the entry points. Every position must be finite, every σ
 finite and positive, and σ_xy small enough for the covariance to be positive definite. One
 NaN σ used to stop the `:locmix` run with an `InexactError` and to make `:ipp` return one
 emitter per localization without an error. The message gives the count and the first index.
@@ -62,7 +87,7 @@ function _require_valid_fits(locs::AbstractVector, caller::AbstractString; zero_
     bad = findall(l -> !_valid_fit(l, zero_sigma), locs)
     isempty(bad) && return nothing
     i = first(bad); l = locs[i]
-    throw(ArgumentError("$caller: $(length(bad)) of $(length(locs)) localizations are failed " *
+    throw(ArgumentError("$caller: $(length(bad)) of $(length(locs)) localizations are not valid " *
         "fits; the first is index $i (x=$(l.x), y=$(l.y), σ_x=$(l.σ_x), σ_y=$(l.σ_y), " *
         "σ_xy=$(get_cov_xy(l))). Positions must be finite, σ finite and positive, and " *
         "|σ_xy| < σ_x·σ_y. Remove them before grouping, e.g. with a filter on σ."))

@@ -661,7 +661,8 @@ the cap, a lower bound rather than a self-consistent root.
 
 `smld` must hold **raw-σ** localizations (e.g. frame-connected blinks). τ is the
 correction to *find*, so an already-σ-corrected input
-(`metadata["sigma_corrected"]==true`) is rejected.
+(`metadata["sigma_corrected"]==true`) is rejected. Failed fits (an infinite σ_x or σ_y) are left
+out, with a warning.
 
 # Returns
 A `NamedTuple` with τ values in **μm**:
@@ -763,6 +764,8 @@ function estimate_se_adjust(smld::SMLMData.SMLD;
         bagol_kwargs...)
 
     _require_2d(smld.emitters, "estimate_se_adjust")
+    kept_rows = _rows_without_failed_fits(smld.emitters, "estimate_se_adjust")
+    kept_rows === nothing || (smld = _smld_rows(smld, kept_rows))
     _require_valid_fits(smld.emitters, "estimate_se_adjust")
     graph_max_gb >= 0 || throw(ArgumentError("graph_max_gb must be non-negative (got $graph_max_gb)"))
     # τ is the σ-correction to FIND; finding it on already-corrected σ is ill-posed.
@@ -985,6 +988,8 @@ function estimate_se_adjust_peraxis(smld::SMLMData.SMLD;
         ks_noise::Float64 = 0.0, grid_um = 0.0:0.0001:0.014,
         n_iterations::Int = 4000, burn_in::Int = 2000, bagol_kwargs...)
     _require_2d(smld.emitters, "estimate_se_adjust_peraxis")
+    kept_rows = _rows_without_failed_fits(smld.emitters, "estimate_se_adjust_peraxis")
+    kept_rows === nothing || (smld = _smld_rows(smld, kept_rows))
     _require_valid_fits(smld.emitters, "estimate_se_adjust_peraxis")
     md = hasproperty(smld, :metadata) ? smld.metadata : Dict{String, Any}()
     if get(md, "sigma_corrected", false) == true
